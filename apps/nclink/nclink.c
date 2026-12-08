@@ -64,7 +64,7 @@ static uint32_t ring_count(void)
     if (*(volatile uint32_t *)(BOOT_REPORT + 0x2cu) != BOOT_MAGIC)
         return 0;
     uint32_t ring = *(volatile uint32_t *)TRACE_RING_PTR;
-    if (ring < 0x08d00000u || ring >= 0x0a000000u - 4112u || (ring & 3u))
+    if (ring < 0x08d00000u || ring >= 0x0c000000u - 4112u || (ring & 3u))   /* same bound as the host */
         return 0;
     return ((volatile uint32_t *)ring)[2];
 }

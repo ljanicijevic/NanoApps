@@ -71,7 +71,7 @@ jobs:
         if: hashFiles('lib/ncproto/Makefile') != ''
         run: make -C lib/ncproto test
       - name: Link bench guard tests
-        run: python3 -m unittest tools/test_nclink_bench.py
+        run: python3 -m unittest tools/test_nclink_bench.py tools/test_devlock.py
       - name: Host tests
         run: |
           if [ -d host/tests ]; then

@@ -50,7 +50,8 @@ class FakeTransport:
             self.mem[BLOCK] = bytes(s)
         return self.sector(addr), 7
 
-    def write(self, addr, data, page0, magic, nonce):
+    def write(self, page0, nonce, data):
+        addr = page0 + nb.SECTOR
         self.log.append(("W", addr))
         self.mem[addr] = bytes(data)
         return 1, 2
@@ -90,7 +91,7 @@ class GuardTests(unittest.TestCase):
     def setUp(self):
         self.tr = make_device()
         self.clock = Clock()
-        self.mb = nb.Mailbox.discover(self.tr, clock=self.clock)
+        self.mb = nb.Mailbox.discover(self.tr, clock=self.clock, sleep=lambda s: None)
 
     def writes(self):
         return [a for op, a in self.tr.log if op == "W"]
@@ -116,6 +117,12 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(nb.GuardError):
             self.mb.write_page1(nb.page1_payload(3))
         self.assertEqual(len(self.writes()), n)
+
+    def test_refuses_after_version_mismatch(self):
+        self.tr.put_word(BLOCK + 8, nb.NCLK_VERSION - 1)
+        with self.assertRaises(nb.GuardError):
+            self.mb.write_page1(nb.page1_payload(1))
+        self.assertEqual(self.writes(), [])
 
     def test_refuses_after_nonce_mismatch(self):
         self.tr.put_word(BLOCK + 4, NONCE ^ 1)     # a new app instance
@@ -147,6 +154,29 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.writes(), [])
 
 
+class LivenessTests(unittest.TestCase):
+    def test_no_write_until_heartbeat_seen_to_move(self):
+        tr = make_device()
+        tr.tick_heartbeat = False
+        clock = Clock()
+        mb = nb.Mailbox(tr, BLOCK, NONCE, clock=clock)
+        for _ in range(3):                       # same heartbeat, no time passes
+            with self.assertRaises(nb.NotLive):
+                mb.write_page1(nb.page1_payload(1))
+        self.assertNotIn("W", [op for op, _ in tr.log])
+        self.assertIsNone(mb.refused)            # not latched: the app may be starting
+        tr.tick_heartbeat = True                 # the app's frame loop runs
+        mb.write_page1(nb.page1_payload(2))
+        self.assertEqual([a for op, a in tr.log if op == "W"], [BLOCK + 512])
+
+    def test_discover_refuses_a_frozen_block(self):
+        tr = make_device()
+        tr.tick_heartbeat = False
+        with self.assertRaises(nb.GuardError):
+            nb.Mailbox.discover(tr, clock=Clock(), sleep=lambda s: None)
+        self.assertNotIn("W", [op for op, _ in tr.log])
+
+
 class DiscoveryTests(unittest.TestCase):
     def test_no_publication(self):
         with self.assertRaises(nb.LinkError):
@@ -155,13 +185,13 @@ class DiscoveryTests(unittest.TestCase):
     def test_freed_block_is_not_used(self):
         tr = make_device(extra=[("NCLKFREE", BLOCK, NONCE)])
         with self.assertRaises(nb.LinkError):
-            nb.Mailbox.discover(tr)
+            nb.Mailbox.discover(tr, sleep=lambda s: None)
 
     def test_discovery_with_wrong_magic_refuses(self):
         tr = make_device()
         tr.put_word(BLOCK, 0x12345678)
         with self.assertRaises(nb.GuardError):
-            nb.Mailbox.discover(tr)
+            nb.Mailbox.discover(tr, sleep=lambda s: None)
         self.assertNotIn("W", [op for op, _ in tr.log])
 
     def test_rejects_unaligned_or_out_of_range_address(self):

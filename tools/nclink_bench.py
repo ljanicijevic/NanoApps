@@ -66,11 +66,11 @@ def parse_page0(data):
 
 # ---------------------------------------------------------------- transport ---
 class HelperTransport:
-    """Talks to harnesses/nclink/nclink_sg (built on first use), which keeps the
-    iPod's SCSI user client open for the whole run."""
+    """Talks to tools/macos/nclink_sg (built into build/ on first use), which
+    keeps the iPod's SCSI user client open for the whole run."""
 
-    SRC = ROOT / "harnesses/nclink/nclink_sg.c"
-    BIN = ROOT / "harnesses/nclink/build/nclink_sg"
+    SRC = ROOT / "tools/macos/nclink_sg.c"
+    BIN = ROOT / "build/nclink_sg"
 
     def __init__(self, dev="auto"):
         self.build()
@@ -102,17 +102,18 @@ class HelperTransport:
             raise LinkError("short read")
         return data, int(head[1])
 
-    def write(self, addr, data, page0, magic, nonce):
-        """One 512-byte write to page0 + 512. The helper re-checks the guard
-        too. Returns (guard_us, write_us)."""
+    def write(self, page0, nonce, data):
+        """One 512-byte write to page0 + 512. The helper re-reads page 0 and
+        refuses unless it holds the NCLink magic, version and this nonce.
+        Returns (guard_us, write_us)."""
         assert len(data) == SECTOR
-        self.p.stdin.write(b"W %x %x %x %x\n" % (addr, page0, magic, nonce) + data)
+        self.p.stdin.write(b"W %x %x\n" % (page0, nonce) + data)
         self.p.stdin.flush()
         head = self.p.stdout.readline().split()
         if head and head[0] == b"REFUSED":
             raise GuardError("helper refused: " + b" ".join(head[1:]).decode())
         if not head or head[0] != b"OK":
-            raise LinkError(f"write {addr:#x}: {b' '.join(head).decode()}")
+            raise LinkError(f"write {page0 + SECTOR:#x}: {b' '.join(head).decode()}")
         return int(head[1]), int(head[2])
 
     def close(self):
@@ -172,14 +173,20 @@ def find_published(entries):
     return None
 
 
+class NotLive(GuardError):
+    """The heartbeat has not been seen to move yet. Refuses the write but does
+    not latch: liveness is proven by a later check."""
+
+
 class Mailbox:
     """Guarded view of one published block. check() runs before every write."""
 
-    def __init__(self, tr, page0, nonce, stale_s=0.2, clock=time.monotonic):
+    def __init__(self, tr, page0, nonce, stale_s=0.2, clock=time.monotonic,
+                 sleep=time.sleep):
         if page0 % SECTOR or not RAM_LO <= page0 <= RAM_HI - 2 * SECTOR:
             raise LinkError(f"published address {page0:#x} is not a valid block")
         self.tr, self.page0, self.page1, self.nonce = tr, page0, page0 + SECTOR, nonce
-        self.stale_s, self.clock = stale_s, clock
+        self.stale_s, self.clock, self.sleep = stale_s, clock, sleep
         self.refused = None           # latched reason once any check fails
         self.last_hb = None
         self.last_hb_change = None
@@ -191,8 +198,17 @@ class Mailbox:
         if not found:
             raise LinkError("no live NCLK publication in the trace ring")
         mb = cls(tr, *found, **kw)
-        mb.check()                    # magic + nonce confirmed by a read
+        mb.wait_live()                # magic, nonce, version and a moving heartbeat
         return mb
+
+    def wait_live(self, tries=50, interval=0.01):
+        """check() until the heartbeat has been seen to move (about 0.5 s)."""
+        for _ in range(tries):
+            try:
+                return self.check()
+            except NotLive:
+                self.sleep(interval)
+        return self.check()
 
     def read_page0(self):
         data, us = self.tr.read(self.page0)
@@ -200,7 +216,8 @@ class Mailbox:
 
     def check(self):
         """Re-read page 0. Raise GuardError (and latch it) unless magic,
-        nonce and version match and the heartbeat moved within stale_s."""
+        nonce and version match and the heartbeat moved within stale_s.
+        Until a heartbeat change has been observed, raise NotLive."""
         if self.refused:
             raise GuardError("mailbox refused earlier: " + self.refused)
         try:
@@ -217,9 +234,13 @@ class Mailbox:
         elif p["version"] != NCLK_VERSION:
             why = f"version {p['version']}"
         else:
-            if p["heartbeat"] != self.last_hb:
+            if self.last_hb is None:
+                self.last_hb = p["heartbeat"]
+            elif p["heartbeat"] != self.last_hb:
                 self.last_hb, self.last_hb_change = p["heartbeat"], now
-            elif now - self.last_hb_change > self.stale_s:
+            if self.last_hb_change is None:
+                raise NotLive(f"heartbeat not yet seen to move (at {p['heartbeat']})")
+            if now - self.last_hb_change > self.stale_s:
                 why = f"heartbeat stuck at {p['heartbeat']} for {now - self.last_hb_change:.2f} s"
         if why:
             self.refused = why
@@ -231,7 +252,7 @@ class Mailbox:
         if len(data) != SECTOR:
             raise ValueError("page 1 writes are whole sectors")
         self.check()
-        r = self.tr.write(self.page1, data, self.page0, NCLK_MAGIC, self.nonce)
+        r = self.tr.write(self.page0, self.nonce, data)
         self.writes += 1
         return r
 
@@ -381,9 +402,7 @@ def main(argv=None):
             return 3
         mb = Mailbox(tr, *found)
         try:
-            mb.check()
-            time.sleep(0.3)
-            mb.check()
+            mb.wait_live()
             res["guard"] = "ok"
         except GuardError as e:
             res["guard"] = f"refused: {e}"

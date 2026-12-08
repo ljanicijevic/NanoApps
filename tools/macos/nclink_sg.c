@@ -6,18 +6,25 @@
  * measurement sees the link and not process start-up, and that it can write
  * while the iPod is ejected (ipod_sg_raw's `auto` mode is read-only).
  *
- * Writes are guarded HERE as well as in the Python bench: every write names the
- * mailbox page 0, its magic and its nonce, and the helper re-reads page 0 right
- * before the write and refuses on any mismatch. It writes only page 0 + 512.
- * There is no unguarded write command. There is no execute command.
+ * What the helper itself enforces on a write (independent of its caller):
+ *   - the target is page0 + 512, and page0 is 512-aligned inside SDRAM;
+ *   - right before the write it reads page0 and requires word 0 == 'NCLK'
+ *     (0x4B4C434E) and word 2 == version 2, both hard-coded here, and word 1
+ *     == the caller's nonce, which must be non-zero.
+ * So it writes only the sector after a sector that currently carries a live
+ * NCLink page 0 header with that nonce. It does NOT check the heartbeat or that
+ * the block was published in the trace ring; tools/nclink_bench.py (Mailbox)
+ * does that before it sends the command. A malformed write command ends the
+ * helper rather than letting its data bytes be read as commands. There is no
+ * execute command and no other write command.
  *
  * Usage: nclink_sg DEV        DEV = auto (exactly one iPod nub) or /dev/diskN
  * Commands, one per line on stdin:
- *   R <addr>                          -> "OK <us>\n" + 512 bytes | "ERR ...\n"
- *   W <addr> <page0> <magic> <nonce>  followed by 512 raw bytes
- *                                     -> "OK <guard_us> <write_us>\n"
- *                                      | "REFUSED <why>\n" | "ERR ...\n"
- *   Q                                 -> exit
+ *   R <addr>             -> "OK <us>\n" + 512 bytes | "ERR ...\n"
+ *   W <page0> <nonce>    followed by 512 raw bytes, written to page0 + 512
+ *                        -> "OK <guard_us> <write_us>\n"
+ *                         | "REFUSED <why>\n" | "ERR ...\n"
+ *   Q                    -> exit
  * All numbers are hex without 0x. Addresses are 512-byte aligned.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -33,6 +40,8 @@
 #define SECTOR 512u
 #define RAM_LO 0x08000000u
 #define RAM_HI 0x0C000000u   /* 64 MiB SDRAM; the heap reaches past 0x0A000000 */
+#define NCLK_MAGIC   0x4B4C434Eu   /* apps/nclink/nclink.c */
+#define NCLK_VERSION 2u
 
 static SCSITaskDeviceInterface **dev;
 static SCSITaskInterface **task;
@@ -148,8 +157,9 @@ int main(int argc, char **argv)
 
     char line[256];
     UInt8 payload[SECTOR];
+    int rc = 0;
     while (fgets(line, sizeof line, stdin)) {
-        unsigned addr = 0, page0 = 0, magic = 0, nonce = 0;
+        unsigned addr = 0, page0 = 0, nonce = 0;
         if (line[0] == 'Q') break;
         if (line[0] == 'R' && sscanf(line + 1, "%x", &addr) == 1) {
             if (!aligned_ram(addr)) { printf("ERR range\n"); fflush(stdout); continue; }
@@ -157,18 +167,24 @@ int main(int argc, char **argv)
             if (c698(2, addr, 0)) { printf("ERR scsi\n"); fflush(stdout); continue; }
             printf("OK %llu\n", (unsigned long long)(now_us() - t0));
             fwrite(buf, 1, SECTOR, stdout); fflush(stdout);
-        } else if (line[0] == 'W' &&
-                   sscanf(line + 1, "%x %x %x %x", &addr, &page0, &magic, &nonce) == 4) {
-            if (read_exact(payload, SECTOR)) break;
-            if (!aligned_ram(page0) || addr != page0 + SECTOR) {
-                printf("REFUSED address\n"); fflush(stdout); continue;
+        } else if (line[0] == 'W') {
+            char extra;
+            if (sscanf(line + 1, "%x %x %c", &page0, &nonce, &extra) != 2) {
+                /* Its 512 data bytes follow; never parse them as commands. */
+                printf("ERR malformed write; exiting\n"); fflush(stdout);
+                rc = 3;
+                break;
             }
+            if (read_exact(payload, SECTOR)) { rc = 3; break; }
+            addr = page0 + SECTOR;
+            if (!aligned_ram(page0)) { printf("REFUSED address\n"); fflush(stdout); continue; }
+            if (!nonce) { printf("REFUSED nonce\n"); fflush(stdout); continue; }
             uint64_t t0 = now_us();
             if (c698(2, page0, 0)) { printf("ERR scsi\n"); fflush(stdout); continue; }
-            uint32_t m, n;
-            memcpy(&m, buf, 4); memcpy(&n, buf + 4, 4);   /* little-endian device words */
-            if (m != magic || n != nonce) {
-                printf("REFUSED guard %08x %08x\n", m, n); fflush(stdout); continue;
+            uint32_t w[3];
+            memcpy(w, buf, sizeof w);              /* little-endian device words */
+            if (w[0] != NCLK_MAGIC || w[1] != nonce || w[2] != NCLK_VERSION) {
+                printf("REFUSED guard %08x %08x %08x\n", w[0], w[1], w[2]); fflush(stdout); continue;
             }
             uint64_t t1 = now_us();
             memcpy(buf, payload, SECTOR);
@@ -184,5 +200,5 @@ int main(int argc, char **argv)
     (*dev)->ReleaseExclusiveAccess(dev);
     (*dev)->Release(dev);
     IODestroyPlugInInterface(plug);
-    return 0;
+    return rc;
 }
