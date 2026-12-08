@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>	<string>org.nanoapps.nclink</string>
+	<key>CFBundleName</key>		<string>NCLink</string>
+	<key>CFBundleExecutable</key>	<string>nclink</string>
+	<key>HBAppKind</key>			<integer>1</integer>
+	<key>HBIconGlyph</key>		<string>link</string>
+	<key>HBIconColor</key>		<string>#b45309</string>
+</dict>
+</plist>
