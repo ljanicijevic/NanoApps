@@ -2,15 +2,19 @@
 
 No test needs the real `claude`, the network or a login: each test writes a
 small Python script named `claude` that records its argv, working directory,
-environment and stdin, and prints Claude Code's stream-json events.
+environment and stdin, and prints Claude Code's stream-json events as the
+real one does (shape taken from Claude Code 2.1.332 on the implementer's
+machine), with switches to misbehave.
 
 Run from the repo root:
     python3 -m unittest discover -s host/tests -t host
 """
 
+import gc
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,20 +23,32 @@ import unittest
 from unittest import mock
 
 from nanoclaude.backends import SYSTEM_PROMPT, BackendError, get_backend
-from nanoclaude.backends.claude_code import FORBIDDEN_ARGS, ClaudeCodeBackend
+from nanoclaude.backends.claude_code import (
+    FORBIDDEN_ARGS,
+    PROMPT_PREFIX,
+    SESSION_NAME,
+    ClaudeCodeBackend,
+    StreamChecker,
+)
 
-FAKE_CLAUDE = r'''#!{python}
+HOST = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+FAKE_CLAUDE = r'''#!@PYTHON@
 import json, os, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(HERE, "mode.json")) as f:
     mode = json.load(f)
 argv = sys.argv[1:]
-prompt = sys.stdin.read()
+raw = sys.stdin.buffer.read()
+prompt = raw.decode("utf-8", "replace")
 cwd = os.getcwd()
-rec = {{"argv": argv, "cwd": cwd, "listing": sorted(os.listdir(cwd)),
-       "env": dict(os.environ), "stdin": prompt, "pid": os.getpid()}}
+rec = {"argv": argv, "cwd": cwd, "listing": sorted(os.listdir(cwd)),
+       "env": dict(os.environ), "stdin": prompt, "stdin_hex": raw.hex(),
+       "pid": os.getpid()}
 with open(os.path.join(HERE, "record.jsonl"), "a") as f:
     f.write(json.dumps(rec) + "\n")
+PREFIX = "Message typed on the iPod:\n"
+text = prompt[len(PREFIX):] if prompt.startswith(PREFIX) else prompt
 
 def arg(name):
     return argv[argv.index(name) + 1] if name in argv else None
@@ -46,7 +62,7 @@ store = os.path.join(HERE, "sessions.json")
 try:
     sessions = json.load(open(store))
 except (OSError, ValueError):
-    sessions = {{}}
+    sessions = {}
 if arg("--session-id"):
     sid = arg("--session-id")
     if sid in sessions:
@@ -61,18 +77,37 @@ elif arg("--resume"):
     history = sessions[sid]
 else:
     sys.exit(2)
+# a started session exists from here on, as with the real CLI
+sessions.setdefault(sid, history)
+with open(store + ".tmp", "w") as f:
+    json.dump(sessions, f)
+os.replace(store + ".tmp", store)
 
 kind = mode.get("kind", "reply")
 if kind == "fail":
     sys.stderr.write("something broke badly\n")
     sys.exit(3)
-tools = mode.get("tools", [])
-out({{"type": "system", "subtype": "init", "cwd": cwd, "session_id": sid,
-     "tools": tools, "mcp_servers": mode.get("mcp", []), "slash_commands": [],
-     "skills": [], "permissionMode": arg("--permission-mode")}})
+for ev in mode.get("before", None) or (
+        [{"type": "system", "subtype": "session_title_changed", "title": arg("--name"),
+          "uuid": "u0", "session_id": sid}] if arg("--name") else []):
+    out(ev)
+if mode.get("text_before_init"):
+    out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+         "delta": {"type": "text_delta", "text": "early"}}})
+init = {"type": "system", "subtype": "init", "cwd": mode.get("cwd", cwd),
+        "session_id": sid, "tools": [], "mcp_servers": [], "slash_commands": [],
+        "skills": [], "additional_directories": [], "plugins": [],
+        "agents": ["claude"], "permissionMode": arg("--permission-mode")}
+init.update(mode.get("init_patch", {}))
+for key in mode.get("init_drop", []):
+    init.pop(key, None)
+if not mode.get("no_init"):
+    out(init)
+for ev in mode.get("after_init", []):
+    out(ev)
 if kind == "error_result":
-    out({{"type": "result", "subtype": "success", "is_error": True,
-         "result": "Not logged in - Please run /login"}})
+    out({"type": "result", "subtype": "success", "is_error": True,
+         "result": "Not logged in - Please run /login"})
     sys.exit(1)
 if kind == "noresult":
     sys.exit(0)
@@ -80,31 +115,38 @@ if kind == "write_file":
     open(os.path.join(cwd, "pwned.txt"), "w").write("x")
 reply = mode.get("reply")
 if reply is None:
-    reply = "Reply %d to %s." % (len(history) + 1, prompt)
+    reply = "Reply %d to %s." % (len(history) + 1, text)
     if history:
         reply += " Earlier you said: %s." % history[-1]
 chunks = mode.get("chunks") or [reply[i:i + 4] for i in range(0, len(reply), 4)]
-out({{"type": "stream_event", "event": {{"type": "message_start"}}}})
-if kind == "tool_use":
-    out({{"type": "stream_event", "event": {{"type": "content_block_start", "index": 0,
-         "content_block": {{"type": "tool_use", "name": "Bash", "input": {{}}}}}}}})
+out({"type": "stream_event", "event": {"type": "message_start"}})
+if mode.get("tool_use"):
+    out({"type": "stream_event", "event": {"type": "content_block_start", "index": 0,
+         "content_block": {"type": "tool_use", "name": "Bash", "input": {}}}})
 if kind != "no_partial":
-    out({{"type": "stream_event", "event": {{"type": "content_block_start", "index": 0,
-         "content_block": {{"type": "text", "text": ""}}}}}})
+    out({"type": "stream_event", "event": {"type": "content_block_start", "index": 0,
+         "content_block": {"type": "text", "text": ""}}})
     for i, c in enumerate(chunks):
-        out({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0,
-             "delta": {{"type": "text_delta", "text": c}}}}}})
+        out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "text_delta", "text": c}}})
         if kind == "slow" and i == 0:
-            time.sleep(30)
-out({{"type": "assistant", "message": {{"role": "assistant",
-     "content": [{{"type": "text", "text": "".join(chunks)}}]}}}})
-history.append(prompt)
+            time.sleep(mode.get("sleep", 30))
+out({"type": "assistant", "parent_tool_use_id": None,
+     "message": {"role": "assistant", "content": [{"type": "text", "text": "".join(chunks)}]}})
+for ev in mode.get("before_result", []):
+    out(ev)
+history.append(text)
 sessions[sid] = history
 with open(store + ".tmp", "w") as f:
     json.dump(sessions, f)
 os.replace(store + ".tmp", store)
-out({{"type": "result", "subtype": "success", "is_error": False,
-     "result": "".join(chunks), "session_id": sid}})
+result = {"type": "result", "subtype": "success", "is_error": False,
+          "result": "".join(chunks), "session_id": sid, "num_turns": 1,
+          "permission_denials": []}
+result.update(mode.get("result_patch", {}))
+for key in mode.get("result_drop", []):
+    result.pop(key, None)
+out(result)
 '''
 
 
@@ -114,7 +156,7 @@ class FakeClaudeCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.claude = os.path.join(self.dir, "claude")
         with open(self.claude, "w") as f:
-            f.write(FAKE_CLAUDE.format(python=sys.executable))
+            f.write(FAKE_CLAUDE.replace("@PYTHON@", sys.executable))
         os.chmod(self.claude, 0o755)
         self.set_mode()
 
@@ -130,9 +172,20 @@ class FakeClaudeCase(unittest.TestCase):
             return [json.loads(line) for line in f]
 
     def backend(self, **kw):
-        b = ClaudeCodeBackend(claude_path=self.claude, kill_grace=0.5, **kw)
+        kw.setdefault("kill_grace", 0.5)
+        b = ClaudeCodeBackend(claude_path=self.claude, **kw)
         self.addCleanup(b.close)
         return b
+
+    def wait_dead(self, pid, seconds=5):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
 
 
 class TestCommandLine(FakeClaudeCase):
@@ -148,7 +201,8 @@ class TestCommandLine(FakeClaudeCase):
         self.assertEqual(value("--output-format"), "stream-json")
         self.assertIn("--verbose", argv)
         self.assertIn("--include-partial-messages", argv)
-        self.assertEqual(value("--system-prompt"), SYSTEM_PROMPT)
+        self.assertTrue(value("--system-prompt").startswith(SYSTEM_PROMPT))
+        self.assertIn("Message typed on the iPod:", value("--system-prompt"))
         # every tool off
         self.assertEqual(value("--tools"), "")
         # no MCP servers: only ours, and ours is empty
@@ -162,21 +216,45 @@ class TestCommandLine(FakeClaudeCase):
         # nothing is ever approved
         self.assertEqual(value("--permission-mode"), "dontAsk")
         self.assertEqual(value("--permission-prompts"), "none")
+        # recognisable session name
+        self.assertEqual(value("--name"), SESSION_NAME)
         for bad in FORBIDDEN_ARGS:
             self.assertNotIn(bad, argv)
         self.assertFalse(any("dangerously" in a or "bypass" in a.lower() for a in argv))
         # the prompt goes through stdin, not argv
-        self.assertNotIn("hello", argv)
-        self.assertEqual(self.records()[0]["stdin"], "hello")
+        self.assertNotIn("hello", " ".join(argv))
+        self.assertEqual(self.records()[0]["stdin"], PROMPT_PREFIX + "hello")
 
     def test_prompt_that_looks_like_an_option_stays_on_stdin(self):
         b = self.backend()
         evil = "--dangerously-skip-permissions --tools default"
         "".join(b.stream(evil))
         rec = self.records()[0]
-        self.assertEqual(rec["stdin"], evil)
+        self.assertEqual(rec["stdin"], PROMPT_PREFIX + evil)
         self.assertNotIn("--dangerously-skip-permissions", rec["argv"])
         self.assertEqual(rec["argv"][rec["argv"].index("--tools") + 1], "")
+
+    def test_no_prompt_can_be_parsed_as_a_command(self):
+        prompts = ["/cost", "/login", " /logout", "\n/model opus", "\t/config",
+                   "\r\n/help", "　/x", " /x", "﻿/x", "​/x",
+                   "!rm -rf ~", "#remember this", "  ", "/", "//x", "\\/x"]
+        for p in prompts:
+            data = ClaudeCodeBackend.build_stdin(p)
+            self.assertTrue(data.startswith(PROMPT_PREFIX.encode()), p)
+            first = data.decode().split("\n", 1)[0]
+            self.assertEqual(first, "Message typed on the iPod:")
+            self.assertEqual(data.decode()[len(PROMPT_PREFIX):], p)
+        b = self.backend()
+        for p in ["/cost", " /logout", "\n/model opus", "!ls"]:
+            "".join(b.stream(p))
+            self.assertEqual(self.records()[-1]["stdin"], PROMPT_PREFIX + p)
+
+    def test_lone_surrogate_is_replaced_and_stdin_closed(self):
+        b = self.backend()
+        out = "".join(b.stream("bad \udcff byte"))
+        rec = self.records()[0]
+        self.assertEqual(rec["stdin"], PROMPT_PREFIX + "bad ? byte")
+        self.assertIn("bad ? byte", out)
 
     def test_forbidden_option_is_refused(self):
         b = self.backend(model="--dangerously-skip-permissions")
@@ -228,6 +306,134 @@ class TestCommandLine(FakeClaudeCase):
         self.assertNotIn("sk-ant-test-not-a-real-key", json.dumps(env))
 
 
+class TestStreamChecker(FakeClaudeCase):
+    """The fail-closed rules, end to end through the fake `claude`."""
+
+    def refused(self, contains="Stopped Claude Code", **mode):
+        self.set_mode(**mode)
+        b = self.backend(sanitize=False)
+        got = []
+        with self.assertRaises(BackendError) as cm:
+            for chunk in b.stream("x"):
+                got.append(chunk)
+        self.assertIn(contains, str(cm.exception))
+        return got, b
+
+    def test_well_formed_stream_passes(self):
+        b = self.backend()
+        self.assertEqual("".join(b.stream("x")), "Reply 1 to x.")
+
+    def test_no_init_event(self):
+        got, _ = self.refused(no_init=True)
+        self.assertEqual(got, [])  # nothing yielded without a checked init
+
+    def test_no_init_and_no_output_at_all(self):
+        got, _ = self.refused(contains="without a start-up report", no_init=True,
+                              kind="noresult")
+        self.assertEqual(got, [])
+
+    def test_init_missing_each_key(self):
+        for key in ("tools", "mcp_servers", "skills", "slash_commands",
+                    "additional_directories", "permissionMode", "cwd"):
+            got, _ = self.refused(init_drop=[key])
+            self.assertEqual(got, [], key)
+
+    def test_init_with_non_empty_or_wrong_lists(self):
+        for patch in ({"tools": ["Bash"]}, {"mcp_servers": [{"name": "x"}]},
+                      {"skills": ["s"]}, {"slash_commands": ["/x"]},
+                      {"additional_directories": ["/etc"]}, {"tools": None},
+                      {"tools": {}}, {"tools": ""}, {"permissionMode": "default"},
+                      {"permissionMode": "bypassPermissions"}):
+            got, _ = self.refused(init_patch=patch)
+            self.assertEqual(got, [], patch)
+
+    def test_init_in_another_directory(self):
+        got, _ = self.refused(cwd="/")
+        self.assertEqual(got, [])
+
+    def test_text_before_init(self):
+        got, _ = self.refused(text_before_init=True)
+        self.assertEqual(got, [])
+
+    def test_other_event_before_init(self):
+        for ev in ({"type": "system", "subtype": "hook_started"},
+                   {"type": "rate_limit_event"},
+                   {"type": "system", "subtype": "session_title_changed",
+                    "title": "something else", "uuid": "u", "session_id": "s"},
+                   {"type": "system", "subtype": "session_title_changed",
+                    "title": SESSION_NAME, "extra": "field"}):
+            got, _ = self.refused(before=[ev])
+            self.assertEqual(got, [], ev)
+
+    def test_title_event_needs_our_name(self):
+        # without --name, even a matching-looking title event is refused
+        self.set_mode(before=[{"type": "system", "subtype": "session_title_changed",
+                               "title": SESSION_NAME}])
+        b = self.backend(session_name=None)
+        with self.assertRaises(BackendError):
+            list(b.stream("x"))
+
+    def test_second_init_is_checked_too(self):
+        bad = {"type": "system", "subtype": "init", "tools": ["Bash"], "mcp_servers": [],
+               "skills": [], "slash_commands": [], "additional_directories": [],
+               "permissionMode": "dontAsk"}
+        self.refused(after_init=[bad])
+
+    def test_tool_use_block(self):
+        self.refused(contains="tool activity", tool_use=True)
+
+    def test_user_event_with_tool_result(self):
+        ev = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "root"}]}}
+        self.refused(contains="tool activity", after_init=[ev])
+
+    def test_plain_user_event(self):
+        ev = {"type": "user", "message": {"role": "user", "content": "hi"}}
+        self.refused(contains="user event", after_init=[ev])
+
+    def test_unknown_event_carrying_tool_activity(self):
+        for ev in ({"type": "progress", "data": {"type": "mcp_tool_use", "name": "x"}},
+                   {"type": "progress", "tool_use_id": "t1"},
+                   {"type": "assistant", "parent_tool_use_id": "t1",
+                    "message": {"content": [{"type": "text", "text": "sub"}]}},
+                   {"type": "stream_event", "event": {"type": "content_block_start",
+                    "content_block": {"type": "web_search_tool_result"}}}):
+            self.refused(contains="tool activity", after_init=[ev])
+
+    def test_unknown_harmless_event_is_allowed(self):
+        self.set_mode(after_init=[{"type": "rate_limit_event", "info": {"status": "ok"}},
+                                  {"type": "system", "subtype": "status", "status": "x"}])
+        b = self.backend()
+        self.assertEqual("".join(b.stream("x")), "Reply 1 to x.")
+
+    def test_permission_denials(self):
+        self.refused(contains="permission denials",
+                     result_patch={"permission_denials": [{"tool_name": "Bash"}]})
+        self.refused(contains="permission denials", result_drop=["permission_denials"])
+
+    def test_num_turns_must_be_one(self):
+        self.refused(contains="model turns", result_patch={"num_turns": 0})
+        self.refused(contains="model turns", result_patch={"num_turns": 3})
+
+    def test_two_results(self):
+        r = {"type": "result", "subtype": "success", "is_error": False,
+             "num_turns": 1, "permission_denials": []}
+        self.refused(contains="two results", before_result=[r])
+
+    def test_refusal_resets_the_session(self):
+        _, b = self.refused(tool_use=True)
+        self.set_mode()
+        self.assertEqual("".join(b.stream("y")), "Reply 1 to y.")
+
+    def test_checker_unit(self):
+        c = StreamChecker("/tmp")
+        with self.assertRaises(BackendError):
+            c.feed(["not", "a", "dict"])
+        c = StreamChecker("/tmp")
+        with self.assertRaises(BackendError):
+            c.finish()
+
+
 class TestStreaming(FakeClaudeCase):
     def test_streams_text_incrementally_and_sanitised(self):
         self.set_mode(chunks=["**Hi** ", "“there” ", "— friend"])
@@ -249,16 +455,27 @@ class TestStreaming(FakeClaudeCase):
         rest = list(gen)
         self.assertLess(time.monotonic() - t1, 5)
         self.assertEqual(rest, [])
-        pid = self.records()[0]["pid"]
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.05)
-        else:
-            self.fail("fake claude still running after cancel")
+        self.assertTrue(self.wait_dead(self.records()[0]["pid"]))
+
+    def test_cancel_before_first_read_is_not_lost(self):
+        b = self.backend()
+        gen = b.stream("x")
+        b.cancel()
+        self.assertEqual(list(gen), [])
+        self.assertEqual(self.records(), [])  # never started
+        self.assertEqual("".join(b.stream("y")), "Reply 1 to y.")
+
+    def test_timeout(self):
+        self.set_mode(kind="slow", reply="first chunk then a long pause")
+        b = self.backend(timeout=0.5)
+        t0 = time.monotonic()
+        with self.assertRaises(BackendError) as cm:
+            list(b.stream("x"))
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertIn("within", str(cm.exception))
+        self.assertTrue(self.wait_dead(self.records()[0]["pid"]))
+        self.set_mode()
+        self.assertEqual("".join(b.stream("y")), "Reply 1 to y.")
 
     def test_reply_from_assistant_message_when_no_partials(self):
         self.set_mode(kind="no_partial", reply="whole reply")
@@ -288,10 +505,10 @@ class TestHistory(FakeClaudeCase):
         "".join(b.stream("second"))
         b.reset()
         three = "".join(b.stream("third"))
+        a1 = self.records()[0]["argv"]
         a3 = self.records()[2]["argv"]
-        sid1 = self.records()[0]["argv"][self.records()[0]["argv"].index("--session-id") + 1]
         self.assertIn("--session-id", a3)
-        self.assertNotEqual(a3[a3.index("--session-id") + 1], sid1)
+        self.assertNotEqual(a3[a3.index("--session-id") + 1], a1[a1.index("--session-id") + 1])
         self.assertEqual(three, "Reply 1 to third.")
 
     def test_failed_first_turn_starts_next_turn_fresh(self):
@@ -299,6 +516,28 @@ class TestHistory(FakeClaudeCase):
         b = self.backend()
         with self.assertRaises(BackendError):
             list(b.stream("x"))
+        self.set_mode()
+        self.assertEqual("".join(b.stream("y")), "Reply 1 to y.")
+
+    def test_first_turn_abandoned_by_consumer(self):
+        self.set_mode(kind="slow", reply="first chunk then a long pause", sleep=1)
+        b = self.backend(sanitize=False)
+        gen = b.stream("x")
+        next(gen)
+        gen.close()  # the consumer stops reading; no cancel()
+        self.set_mode()
+        self.assertEqual("".join(b.stream("y")), "Reply 1 to y.")
+
+    def test_reset_during_reply(self):
+        self.set_mode(kind="slow", reply="first chunk then a long pause")
+        b = self.backend(sanitize=False)
+        gen = b.stream("x")
+        self.assertEqual(next(gen), "firs")
+        b.reset()
+        t0 = time.monotonic()
+        self.assertEqual(list(gen), [])  # ends promptly, no raw exception
+        self.assertLess(time.monotonic() - t0, 3)
+        self.assertTrue(self.wait_dead(self.records()[0]["pid"]))
         self.set_mode()
         self.assertEqual("".join(b.stream("y")), "Reply 1 to y.")
 
@@ -337,23 +576,9 @@ class TestErrorsAndSafety(FakeClaudeCase):
     def test_no_result(self):
         self.set_mode(kind="noresult")
         b = self.backend()
-        with self.assertRaises(BackendError):
-            list(b.stream("x"))
-
-    def test_refuses_when_started_with_tools_or_mcp(self):
-        for mode in ({"tools": ["Bash", "Write"]}, {"mcp": [{"name": "x"}]}):
-            self.set_mode(**mode)
-            b = self.backend()
-            with self.assertRaises(BackendError) as cm:
-                list(b.stream("x"))
-            self.assertIn("Stopped Claude Code", str(cm.exception))
-
-    def test_refuses_tool_use(self):
-        self.set_mode(kind="tool_use")
-        b = self.backend()
         with self.assertRaises(BackendError) as cm:
             list(b.stream("x"))
-        self.assertIn("tool", str(cm.exception))
+        self.assertIn("without a reply", str(cm.exception))
 
     def test_refuses_when_working_directory_is_written(self):
         self.set_mode(kind="write_file")
@@ -362,6 +587,36 @@ class TestErrorsAndSafety(FakeClaudeCase):
             list(b.stream("x"))
         self.assertIn("working directory", str(cm.exception))
         self.assertFalse(os.path.exists(self.records()[0]["cwd"]))  # removed by reset
+
+    def test_garbage_collected_backend_leaves_nothing(self):
+        self.set_mode(kind="slow", reply="first chunk then a long pause")
+        b = ClaudeCodeBackend(claude_path=self.claude, sanitize=False)
+        gen = b.stream("x")
+        next(gen)
+        workdir = b.workdir
+        del gen, b
+        gc.collect()
+        self.assertTrue(self.wait_dead(self.records()[0]["pid"]))
+        self.assertFalse(os.path.exists(workdir))
+
+    def test_interpreter_exit_leaves_nothing(self):
+        self.set_mode(kind="slow", reply="first chunk then a long pause")
+        script = (
+            "import sys\n"
+            "from nanoclaude.backends.claude_code import ClaudeCodeBackend\n"
+            "b = ClaudeCodeBackend(claude_path=sys.argv[1])\n"
+            "g = b.stream('x')\n"
+            "next(g)\n"
+            "print(b.workdir, flush=True)\n"
+            "sys.exit(0)  # no close(), generator still open\n")
+        env = dict(os.environ, PYTHONPATH=HOST)
+        p = subprocess.run([sys.executable, "-c", script, self.claude], env=env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        workdir = p.stdout.strip()
+        self.assertTrue(workdir)
+        self.assertTrue(self.wait_dead(self.records()[0]["pid"]))
+        self.assertFalse(os.path.exists(workdir))
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ Run from the repo root:
 """
 
 import random
+import time
 import unittest
 
 from nanoclaude.sanitize import (
@@ -39,6 +40,7 @@ SAMPLES = [
     "Mixed **bold [link](u) inside** and [**bold link**](v) and [`code`](w)",
     "**" + "x" * 30 + "** " + "*" * 70 + " end",
     "[" + "long " * 30 + "](never)",
+    "Nested [a [b [c](u1)](u2)](u3) and [x [y] z](w) then ] (v)",
 ]
 
 
@@ -235,6 +237,37 @@ class TestHoldBack(unittest.TestCase):
         self.assertEqual(s.feed("next"), "\nnext")
         self.assertEqual(s.feed("\n\n\n"), "")
         self.assertEqual(s.flush(), "")
+
+    def test_nested_links_do_not_leak_urls(self):
+        self.assertEqual(sanitize("[a [b [c](u1)](u2)](u3)"), "[a [b c]]")
+        self.assertEqual(sanitize("x [p [q](r) and] (y)"), "x [p q and] (y)")
+
+    def test_cost_is_linear_however_input_arrives(self):
+        # One huge chunk full of links used to be quadratic (85 s for 1 MB).
+        # Compare a single feed with the same text fed in small chunks; both
+        # are linear now, so the ratio stays small on any machine.
+        for unit in ("[a](b) ", "![a](b) ", "**x** ", "[" * 3 + "x "):
+            text = unit * (200000 // len(unit))
+
+            def whole():
+                s = StreamSanitizer()
+                s.feed(text)
+                s.flush()
+
+            def streamed():
+                s = StreamSanitizer()
+                for i in range(0, len(text), 64):
+                    s.feed(text[i:i + 64])
+                s.flush()
+            t_whole = min(self._time(whole) for _ in range(2))
+            t_stream = min(self._time(streamed) for _ in range(2))
+            self.assertLess(t_whole, 3 * t_stream + 0.2, (unit, t_whole, t_stream))
+
+    @staticmethod
+    def _time(fn):
+        t0 = time.perf_counter()
+        fn()
+        return time.perf_counter() - t0
 
     def test_feed_after_flush_and_reset(self):
         s = StreamSanitizer()

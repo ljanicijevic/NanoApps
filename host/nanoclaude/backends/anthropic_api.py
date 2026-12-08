@@ -17,6 +17,19 @@ completed reply it appends the final message's content blocks (not just the
 text) as the assistant turn and sends the whole history next time.
 ``reset()`` empties it. A cancelled or failed turn is dropped from the
 history so user and assistant turns keep alternating.
+
+After a mid-stream server-side fallback the final content contains a
+``fallback`` block. Following the skill (model-migration, "Echoing fallback
+turns back"), blocks before the last ``fallback`` block are echoed only if
+they are ``text`` blocks, ``fallback`` blocks, or server-tool blocks whose
+``server_tool_use`` and result are both present; ``thinking``,
+``redacted_thinking``, ``tool_use``, an unpaired ``server_tool_use`` and any
+unrecognised block type before the boundary are dropped. The ``fallback``
+blocks stay where they were, and everything after the last one is kept.
+
+Minimum SDK: ``anthropic`` 0.120.0, whose changelog (2026-07-24) adds the
+"server-side fallbacks default option"; older versions, or a package without
+``__version__``, raise ``BackendError``.
 """
 
 import os
@@ -30,6 +43,59 @@ DEFAULT_MODEL = "claude-opus-5-5"
 DEFAULT_EFFORT = "low"
 DEFAULT_MAX_TOKENS = 16000
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+MIN_SDK_VERSION = (0, 120, 0)
+
+
+def _parse_version(text):
+    parts = []
+    for piece in str(text).split(".")[:3]:
+        digits = ""
+        for ch in piece:
+            if not ch.isdigit():
+                break
+            digits += ch
+        if not digits:
+            return None
+        parts.append(int(digits))
+    return tuple(parts) if len(parts) == 3 else None
+
+
+def _btype(block):
+    return block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+
+
+def _battr(block, name):
+    return block.get(name) if isinstance(block, dict) else getattr(block, name, None)
+
+
+def _is_server_result(t):
+    return isinstance(t, str) and t.endswith("_tool_result") and t != "tool_result"
+
+
+def history_content(content):
+    """The content blocks to echo back as the assistant turn (see the module
+    docstring for the fallback rule)."""
+    content = list(content or [])
+    last = None
+    for i, block in enumerate(content):
+        if _btype(block) == "fallback":
+            last = i
+    if last is None:
+        return content
+    before = content[:last]
+    uses = {_battr(b, "id") for b in before if _btype(b) == "server_tool_use"}
+    results = {_battr(b, "tool_use_id") for b in before if _is_server_result(_btype(b))}
+    paired = (uses & results) - {None}
+    kept = []
+    for b in before:
+        t = _btype(b)
+        if t in ("text", "fallback"):
+            kept.append(b)
+        elif t == "server_tool_use" and _battr(b, "id") in paired:
+            kept.append(b)
+        elif _is_server_result(t) and _battr(b, "tool_use_id") in paired:
+            kept.append(b)
+    return kept + content[last:]
 
 
 class AnthropicApiBackend(Backend):
@@ -54,11 +120,9 @@ class AnthropicApiBackend(Backend):
     def __repr__(self):
         return "AnthropicApiBackend(model=%r)" % self.model
 
-    def reset(self):
+    def _reset(self):
+        # a new list: a reply still finishing writes to the old one
         self.messages = []
-
-    def close(self):
-        self.cancel()
 
     # -- setup ------------------------------------------------------------
 
@@ -72,6 +136,13 @@ class AnthropicApiBackend(Backend):
                     "api backend cannot run. Use the claude backend, or "
                     "install the package in a virtual environment.") from None
             self._sdk = anthropic
+        version = _parse_version(getattr(self._sdk, "__version__", ""))
+        if version is None or version < MIN_SDK_VERSION:
+            raise BackendError(
+                "The installed 'anthropic' package (version %s) is too old for "
+                "the api backend; it needs %s or later." % (
+                    getattr(self._sdk, "__version__", "unknown"),
+                    ".".join(map(str, MIN_SDK_VERSION))))
         return self._sdk
 
     def _get_client(self):
@@ -113,12 +184,12 @@ class AnthropicApiBackend(Backend):
         return BackendError("Anthropic API call failed: %s" % self._scrub(
             "%s: %s" % (type(exc).__name__, exc)))
 
-    def build_request(self):
+    def build_request(self, messages=None):
         req = {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "system": self.system_prompt,
-            "messages": list(self.messages),
+            "messages": list(self.messages if messages is None else messages),
         }
         if self.effort:
             req["output_config"] = {"effort": self.effort}
@@ -131,11 +202,12 @@ class AnthropicApiBackend(Backend):
 
     def _stream(self, prompt):
         sdk, client = self._get_client()
-        self.messages.append({"role": "user", "content": prompt})
+        msgs = self.messages  # reset() swaps in a new list; this turn keeps its own
+        msgs.append({"role": "user", "content": prompt})
         completed = False
         try:
             try:
-                manager = client.beta.messages.stream(**self.build_request())
+                manager = client.beta.messages.stream(**self.build_request(msgs))
                 with manager as stream:
                     with self._stream_lock:
                         self._stream_obj = stream
@@ -161,11 +233,12 @@ class AnthropicApiBackend(Backend):
                     self._stream_obj = None
             if getattr(final, "stop_reason", None) == "refusal":
                 raise BackendError("Claude declined to answer that.")
-            self.messages.append({"role": "assistant", "content": final.content})
+            msgs.append({"role": "assistant",
+                         "content": history_content(getattr(final, "content", []))})
             completed = True
         finally:
-            if not completed and self.messages and self.messages[-1].get("role") == "user":
-                self.messages.pop()
+            if not completed and msgs and msgs[-1].get("role") == "user":
+                msgs.pop()
 
     def _cancel(self):
         with self._stream_lock:

@@ -4,9 +4,11 @@ Run from the repo root:
     python3 -m unittest discover -s host/tests -t host
 """
 
+import os
 import threading
 import time
 import unittest
+from unittest import mock
 
 from nanoclaude.backends import SYSTEM_PROMPT, Backend, BackendError, get_backend
 from nanoclaude.backends.mock import MockBackend
@@ -135,6 +137,60 @@ class TestMock(unittest.TestCase):
     def test_non_text_prompt(self):
         with self.assertRaises(BackendError):
             list(MockBackend().stream(b"bytes"))
+
+    def test_empty_prompt(self):
+        b = MockBackend()
+        for p in ("", "   ", "\n\t"):
+            with self.assertRaises(BackendError) as cm:
+                list(b.stream(p))
+            self.assertIn("empty", str(cm.exception))
+        self.assertEqual(b.prompts, [])
+
+
+class TestBaseContract(unittest.TestCase):
+    def test_cancel_before_first_read_is_not_lost(self):
+        b = MockBackend(script=["never sent"])
+        gen = b.stream("x")
+        b.cancel()
+        self.assertEqual(list(gen), [])
+        self.assertEqual(b.prompts, [])
+        # the next reply is unaffected
+        self.assertEqual("".join(b.stream("y")), "never sent")
+
+    def test_other_exceptions_become_backend_errors(self):
+        b = MockBackend(script=[RuntimeError("boom"), KeyError("k")])
+        for want in ("RuntimeError: boom", "KeyError"):
+            with self.assertRaises(BackendError) as cm:
+                list(b.stream("x"))
+            self.assertIn(want, str(cm.exception))
+            self.assertIn("mock backend failed", str(cm.exception))
+
+    def test_exception_message_never_contains_the_api_key(self):
+        key = "sk-ant-test-0000-not-a-real-key"
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": key}):
+            b = MockBackend(script=[RuntimeError("leaked " + key)])
+            with self.assertRaises(BackendError) as cm:
+                list(b.stream("x"))
+        self.assertNotIn(key, str(cm.exception))
+
+    def test_timeout(self):
+        b = MockBackend(script=["x" * 100], chunk_size=1, delay=0.05, timeout=0.3)
+        t0 = time.monotonic()
+        with self.assertRaises(BackendError) as cm:
+            list(b.stream("slow"))
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertIn("within 0.3 s", str(cm.exception))
+        b.script = ["quick"]
+        b.delay = 0
+        self.assertEqual("".join(b.stream("again")), "quick")
+
+    def test_reset_during_reply_cancels_it(self):
+        b = MockBackend(script=["abcdefgh"], chunk_size=1, sanitize=False)
+        gen = b.stream("x")
+        self.assertEqual(next(gen), "a")
+        b.reset()
+        self.assertEqual(list(gen), [])
+        self.assertEqual(b.conversations, 1)
 
 
 if __name__ == "__main__":

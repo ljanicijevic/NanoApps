@@ -20,19 +20,25 @@ from nanoclaude.backends.anthropic_api import (
     DEFAULT_MODEL,
     FALLBACK_BETA,
     AnthropicApiBackend,
+    history_content,
 )
 
 FAKE_KEY = "sk-ant-test-0000-not-a-real-key"
 
 
-def make_sdk(replies=None, error=None, block=None, stop_reason="end_turn"):
+def make_sdk(replies=None, error=None, block=None, stop_reason="end_turn",
+             version="2.18.0", final_content=None):
     """A stand-in for the `anthropic` module.
 
     replies: list of chunk lists, one per request.
     error:   exception instance raised when the stream is iterated.
     block:   if true, the first stream stalls after its first chunk until closed.
+    version: the module's __version__ (None: attribute absent).
+    final_content: content blocks of the final message (default: thinking + text).
     """
     sdk = types.SimpleNamespace()
+    if version is not None:
+        sdk.__version__ = version
 
     class APIError(Exception):
         def __init__(self, message="", status_code=None):
@@ -100,10 +106,10 @@ def make_sdk(replies=None, error=None, block=None, stop_reason="end_turn"):
 
         def get_final_message(self):
             text = "".join(self.chunks)
-            return types.SimpleNamespace(
-                stop_reason=stop_reason,
-                content=[{"type": "thinking", "thinking": "", "signature": "sig"},
-                         {"type": "text", "text": text}])
+            content = final_content if final_content is not None else [
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "text", "text": text}]
+            return types.SimpleNamespace(stop_reason=stop_reason, content=content)
 
     class Messages:
         def stream(self, **kw):
@@ -144,6 +150,17 @@ class TestSetup(ApiCase):
             with self.assertRaises(BackendError) as cm:
                 list(b.stream("hi"))
         self.assertIn("'anthropic' Python package is not installed", str(cm.exception))
+
+    def test_sdk_version_check(self):
+        for version in ("0.119.9", "0.7.3", None, "unknown"):
+            b = AnthropicApiBackend(sdk=make_sdk(version=version))
+            with self.assertRaises(BackendError) as cm:
+                list(b.stream("hi"))
+            self.assertIn("too old", str(cm.exception))
+            self.assertIn("0.120.0", str(cm.exception))
+        for version in ("0.120.0", "1.0.0", "2.18.0", "2.18.0rc1"):
+            b = AnthropicApiBackend(sdk=make_sdk(version=version))
+            self.assertEqual("".join(b.stream("hi")), "default reply")
 
     def test_key_comes_from_environment_and_is_not_shown(self):
         sdk = make_sdk()
@@ -199,6 +216,52 @@ class TestConversation(ApiCase):
         self.assertEqual(msgs[1]["content"][1], {"type": "text", "text": "Nice to meet you, Ada."})
         self.assertEqual(msgs[1]["content"][0]["type"], "thinking")
         self.assertEqual(msgs[2]["content"], "what is my name?")
+
+    def test_history_after_mid_stream_fallback(self):
+        content = [
+            {"type": "thinking", "thinking": "", "signature": "a"},
+            {"type": "redacted_thinking", "data": "x"},
+            {"type": "text", "text": "Part one. "},
+            {"type": "tool_use", "id": "t1", "name": "x", "input": {}},
+            {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}},
+            {"type": "web_search_tool_result", "tool_use_id": "s1", "content": []},
+            {"type": "server_tool_use", "id": "s2", "name": "web_search", "input": {}},
+            {"type": "mystery_internal", "x": 1},
+            {"type": "fallback", "from": {"model": "a"}, "to": {"model": "b"}},
+            {"type": "thinking", "thinking": "", "signature": "b"},
+            {"type": "text", "text": "Part two."},
+        ]
+        sdk = make_sdk(replies=[["Part one. ", "Part two."]], final_content=content)
+        b = AnthropicApiBackend(sdk=sdk)
+        list(b.stream("q"))
+        kept = b.messages[1]["content"]
+        self.assertEqual([blk["type"] for blk in kept],
+                         ["text", "server_tool_use", "web_search_tool_result",
+                          "fallback", "thinking", "text"])
+        self.assertEqual(kept[1]["id"], "s1")
+        # two fallback blocks: the boundary is the last one; earlier ones stay
+        two = [{"type": "thinking"}, {"type": "fallback", "n": 1}, {"type": "thinking"},
+               {"type": "text", "text": "t"}, {"type": "fallback", "n": 2},
+               {"type": "text", "text": "u"}]
+        self.assertEqual(history_content(two), [two[1], two[3], two[4], two[5]])
+        # no fallback: unchanged
+        plain = [{"type": "thinking"}, {"type": "text", "text": "x"}]
+        self.assertEqual(history_content(plain), plain)
+        # SDK objects instead of dicts
+        objs = [types.SimpleNamespace(type="thinking"), types.SimpleNamespace(type="fallback"),
+                types.SimpleNamespace(type="text", text="y")]
+        self.assertEqual(history_content(objs), objs[1:])
+
+    def test_reset_during_reply(self):
+        sdk = make_sdk(replies=[["first ", "second"]], block=True)
+        b = AnthropicApiBackend(sdk=sdk, sanitize=False)
+        gen = b.stream("old conversation")
+        self.assertEqual(next(gen), "first ")
+        b.reset()
+        self.assertEqual(list(gen), [])
+        self.assertEqual(b.messages, [])
+        list(b.stream("new"))
+        self.assertEqual(sdk.requests[1]["messages"], [{"role": "user", "content": "new"}])
 
     def test_reset_starts_fresh(self):
         sdk = make_sdk()

@@ -77,6 +77,6 @@ class MockBackend(Backend):
         # what a real conversation would remember.
         self.history.append((prompt, "".join(sent)))
 
-    def reset(self):
+    def _reset(self):
         self.history = []
         self.conversations += 1

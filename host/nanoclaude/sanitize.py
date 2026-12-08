@@ -39,12 +39,18 @@ hold back, and for how long:
   end of the line, capped at ``LOOKAHEAD`` characters;
 - a ``[`` that may open a link: until ``](``, a newline, another ``[``, or
   ``LINK_TEXT_MAX`` characters, whichever comes first;
+- a ``]`` after an unclosed literal ``[`` on the same line: one character,
+  to see whether a ``(url)`` follows (it is dropped, so nested links do not
+  leak URLs);
 - newlines: until the next visible character (trailing newlines at the end
   of a reply are dropped).
 
 It never waits for a closing marker: an unclosed ``**`` or `` ` `` costs
 nothing, because emphasis markers are judged by their neighbours only and a
 code span ends at the end of its line.
+
+``feed()`` works through its input in slices of ``SLICE`` characters, so the
+cost is linear in the input however it is split.
 """
 
 import codecs
@@ -67,11 +73,14 @@ DEFAULT_ALLOWED = frozenset(chr(c) for c in range(0x20, 0x7F)) | {"°", "•"}
 LOOKAHEAD = 64
 #: Longest link text (between ``[`` and ``]``) recognised as a link.
 LINK_TEXT_MAX = 120
+#: ``feed()`` processes its input in slices of at most this many characters,
+#: so the cost stays linear however large one chunk is.
+SLICE = 1024
 
 _BULLET = "•"
 # Private-use character marking "a link URL follows; drop it". Incoming
 # copies are replaced before processing, so it can only come from us.
-_URL_MARK = ""
+_URL_MARK = "\ue000"
 _ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 
 # Explicit mappings for characters NFKD does not reduce to ASCII.
@@ -162,6 +171,7 @@ class StreamSanitizer:
         self._skip_line = False     # dropping the rest of a fence line
         self._code_span = 0         # backtick count of the open code span
         self._url_depth = 0         # >0 while dropping a link URL
+        self._open_brackets = 0     # literal "[" not yet closed on this line
         self._prev = "\n"           # previous source character
         self._pending_nl = 0        # newlines held until visible text follows
         self._started = False       # emitted anything visible yet
@@ -181,8 +191,12 @@ class StreamSanitizer:
             chunk = self._decoder.decode(bytes(chunk))
         if not chunk:
             return ""
-        self._buf += chunk.replace(_URL_MARK, "�")
-        return self._run(final=False)
+        chunk = chunk.replace(_URL_MARK, "\ufffd")
+        out = []
+        for k in range(0, len(chunk), SLICE):
+            self._buf += chunk[k:k + SLICE]
+            out.append(self._run(final=False))
+        return "".join(out)
 
     def flush(self):
         """End of reply: decide everything still held back and return it."""
@@ -190,7 +204,7 @@ class StreamSanitizer:
             return ""
         tail = self._decoder.decode(b"", final=True)
         if tail:
-            self._buf += tail.replace(_URL_MARK, "�")
+            self._buf += tail.replace(_URL_MARK, "\ufffd")
         out = self._run(final=True)
         self._done = True
         return out
@@ -280,6 +294,7 @@ class StreamSanitizer:
         if c == "\n":
             self._line_start = True
             self._code_span = 0
+            self._open_brackets = 0
             self._prev = "\n"
             self._emit("\n", out)
             return i + 1
@@ -355,7 +370,21 @@ class StreamSanitizer:
                 text, end = r
                 return buf[:i] + text + _URL_MARK + buf[end:], i
             self._emit("[", out)
+            self._open_brackets += 1
             self._prev = "["
+            return i + 1
+
+        if c == "]" and self._open_brackets:
+            # "](" closing an outer bracket of a nested link: keep the "]",
+            # drop the URL
+            if i + 1 >= n and not final:
+                return None
+            self._open_brackets -= 1
+            self._emit("]", out)
+            self._prev = "]"
+            if i + 1 < n and buf[i + 1] == "(":
+                self._url_depth = 1
+                return i + 2
             return i + 1
 
         self._emit(" " if c == "\t" else c, out)
@@ -389,6 +418,7 @@ class StreamSanitizer:
             return i + 1  # indentation outside code is dropped
         if c == "\n":
             self._prev = "\n"
+            self._open_brackets = 0
             self._emit("\n", out)
             return i + 1
 
