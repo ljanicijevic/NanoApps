@@ -127,25 +127,27 @@ extern "C" {
 #define NCP_SEQ_DUP            1
 #define NCP_SEQ_GAP            2
 
-/* Timing and limits (milliseconds / bytes / counts). Enforced by callers. */
-#define NCP_DEV_COMMIT_MS      250
+/* Timing and limits (milliseconds / bytes / counts). The library has no
+ * clock: callers enforce the times. See docs/protocol.md section 15. */
+#define NCP_DEV_COMMIT_MS      50     /* device commits every UI frame, and at least this often */
+#define NCP_WRITE_LIVE_MS      200    /* host writes only if it saw the device heartbeat move this recently */
 #define NCP_HOST_COMMIT_MS     1000
-#define NCP_PEER_TIMEOUT_MS    5000
+#define NCP_ATTACH_TIMEOUT_MS  2000   /* host gives up on an unacknowledged epoch */
+#define NCP_PEER_TIMEOUT_MS    5000   /* user-interface "peer offline" only, never a write window */
 #define NCP_PING_INTERVAL_MS   10000
-#define NCP_TEARDOWN_GRACE_MS  1000
-#define NCP_TORN_RETRIES       3
+#define NCP_TORN_RETRIES       32     /* polls a frame may stay invalid before NCP_E_CORRUPT */
+#define NCP_RETIRED_EPOCHS     4      /* abandoned host epochs the device refuses to re-adopt */
 #define NCP_PROMPT_MAX         4096
 
 /* ---- Return codes -------------------------------------------------------- */
 
 #define NCP_OK                 0
 #define NCP_NEW_PEER           1      /* poll: a new session with the peer started */
-#define NCP_GAP                2      /* recv: frame delivered, but seq numbers were skipped */
 #define NCP_E_ARG              (-1)
 #define NCP_E_MAGIC            (-2)   /* device magic missing or cleared: session over */
 #define NCP_E_VERSION          (-3)
 #define NCP_E_NONCE            (-4)   /* device nonce changed: session over */
-#define NCP_E_TORN             (-5)   /* checksum mismatch: retry on the next poll */
+#define NCP_E_TORN             (-5)   /* checksum or sequence mismatch: retry on the next poll */
 #define NCP_E_FULL             (-6)   /* ring has no room: nothing written, retry later */
 #define NCP_E_EMPTY            (-7)
 #define NCP_E_TOO_BIG          (-8)
@@ -190,14 +192,15 @@ typedef struct ncp_session {
     uint32_t  peer_caps;
     uint32_t  tx_seq;         /* seq of the next frame sent */
     uint32_t  rx_seq;         /* seq expected next */
-    uint32_t  rx_gaps;
-    uint32_t  rx_dups;
-    uint32_t  last_gap;
+    uint32_t  seed;           /* frame CRC seed: ncp_frame_seed(nonce, epoch) */
+    uint32_t  rx_torn;        /* polls on which the next frame did not validate */
     uint32_t  torn_tail;
     uint32_t  torn_count;
+    uint32_t  retired[NCP_RETIRED_EPOCHS];  /* device: abandoned host epochs */
+    uint32_t  retired_next;
 } ncp_session;
 
-/* Snapshot of a session, stable for bindings: 16 x uint32_t. */
+/* Snapshot of a session, stable for bindings: 14 x uint32_t. */
 typedef struct ncp_info {
     uint32_t role;
     uint32_t attached;        /* device: valid host seen; host: epoch acknowledged */
@@ -211,9 +214,7 @@ typedef struct ncp_info {
     uint32_t rx_used;         /* bytes waiting in the inbound ring */
     uint32_t tx_seq;
     uint32_t rx_seq;
-    uint32_t rx_gaps;
-    uint32_t rx_dups;
-    uint32_t last_gap;
+    uint32_t rx_torn;         /* polls on which the next frame did not validate */
     uint32_t hello_rx;        /* 1 once a valid HELLO arrived */
 } ncp_info;
 
@@ -230,7 +231,9 @@ bool     ncp_utf8_valid(const uint8_t *s, size_t len);
 size_t   ncp_utf8_cut(const uint8_t *s, size_t len, size_t max);
 
 /* Classify seq against *expected. OK and GAP advance *expected to seq + 1;
- * DUP leaves it. *gap (optional) receives the number of skipped frames. */
+ * DUP leaves it. *gap (optional) receives the number of skipped frames.
+ * ncp_recv delivers only NCP_SEQ_OK frames; GAP or DUP at the read position
+ * is treated as a torn read (docs/protocol.md section 10). */
 int      ncp_seq_check(uint32_t *expected, uint32_t seq, uint32_t *gap);
 
 /* Ring arithmetic for offsets in [0, size). One byte is always left free. */
@@ -241,21 +244,31 @@ uint32_t ncp_ring_free(uint32_t head, uint32_t tail, uint32_t size);
  * NCP_E_TYPE, NCP_E_DIR or NCP_E_FLAGS. */
 int      ncp_frame_check_dir(uint8_t type, uint8_t flags, uint32_t sender_role);
 
-/* Encode f (including f->seq) into out. Returns bytes written or NCP_E_*. */
-int      ncp_frame_encode(uint8_t *out, size_t cap, const ncp_frame *f);
+/* Frame CRC seed that binds frames to one session: the CRC-32 of the 8
+ * bytes le32(nonce) || le32(epoch). A frame's CRC is then the CRC-32 of
+ * those 8 bytes followed by header bytes 0..15 and the payload. */
+uint32_t ncp_frame_seed(uint32_t nonce, uint32_t epoch);
 
-/* Decode one frame from in. Returns bytes consumed or NCP_E_*. f->payload
- * points into in. NCP_E_TORN: truncated or checksum mismatch. */
-int      ncp_frame_decode(const uint8_t *in, size_t avail, ncp_frame *f);
+/* Encode f (including f->seq) into out with the given seed (0 = unbound).
+ * Returns bytes written or NCP_E_*. */
+int      ncp_frame_encode(uint8_t *out, size_t cap, const ncp_frame *f, uint32_t seed);
+
+/* Decode one frame from in, checking its CRC against seed. Returns bytes
+ * consumed or NCP_E_*. f->payload points into in. NCP_E_TORN: truncated or
+ * checksum mismatch (including a frame from another session). */
+int      ncp_frame_decode(const uint8_t *in, size_t avail, ncp_frame *f, uint32_t seed);
 
 /* Validate a device header (page 0). nonce 0 accepts any nonce. */
 int      ncp_mailbox_check(const uint8_t *page0, uint32_t nonce);
 
-/* Write guard: NCP_OK when a page 0 read shows the device magic and this
- * nonce (both are constant for a session, so no checksum is needed);
- * NCP_E_MAGIC or NCP_E_NONCE otherwise. The host calls it on a fresh read
- * before every sector write. */
-int      ncp_host_write_ok(const uint8_t *page0, uint32_t nonce);
+/* Write guard, part 1: NCP_OK when a page 0 read shows the device magic,
+ * this protocol version and this nonce (all constant for a session, so no
+ * checksum is needed); NCP_E_MAGIC, NCP_E_VERSION or NCP_E_NONCE otherwise.
+ * *heartbeat (optional) receives the heartbeat field as read, valid or not.
+ * Part 2 is the caller's: it may write only if it has seen that heartbeat
+ * change within NCP_WRITE_LIVE_MS (docs/protocol.md section 9.2). The
+ * Python binding's HostWriter does both. */
+int      ncp_host_write_ok(const uint8_t *page0, uint32_t nonce, uint32_t *heartbeat);
 
 /* ---- Session: device role ------------------------------------------------ */
 
@@ -265,12 +278,14 @@ int      ncp_host_write_ok(const uint8_t *page0, uint32_t nonce);
 int      ncp_dev_init(ncp_session *s, uint8_t *mb, uint32_t nonce, uint32_t caps);
 
 /* Read and validate the host header. NCP_NEW_PEER: a new host epoch was
- * adopted (send HELLO). NCP_E_DETACHED: no valid host for this nonce.
+ * adopted (send HELLO). NCP_E_DETACHED: no valid host for this nonce, or the
+ * header carries an epoch this device already abandoned (state unchanged).
  * NCP_E_TORN: header did not validate; state unchanged. */
 int      ncp_dev_poll(ncp_session *s);
 
-/* Clear the magic, then zero page 0. Free the block no sooner than
- * NCP_TEARDOWN_GRACE_MS later. */
+/* If page 0 still carries this session's nonce: clear the magic, then zero
+ * page 0. Otherwise (a later instance re-initialised the block) touch
+ * nothing. Idempotent. The block itself is never freed (section 2). */
 void     ncp_dev_teardown(ncp_session *s);
 
 /* ---- Session: host role -------------------------------------------------- */
@@ -283,10 +298,11 @@ int      ncp_host_attach(ncp_session *s, uint8_t *mb, uint32_t nonce,
                          uint32_t epoch, uint32_t caps);
 
 /* Call after copying a fresh device read into page 0 of the image. Returns
- * NCP_OK or NCP_NEW_PEER (first acknowledgement) when writing is allowed,
- * NCP_E_PENDING (allowed: keep committing, but no frames yet), NCP_E_TORN
- * (do not write this cycle), or a fatal NCP_E_MAGIC / NCP_E_NONCE /
- * NCP_E_VERSION / NCP_E_DETACHED / NCP_E_CORRUPT (stop writing). */
+ * NCP_OK or NCP_NEW_PEER (first acknowledgement), NCP_E_PENDING (keep
+ * committing, no frames yet; give up after NCP_ATTACH_TIMEOUT_MS),
+ * NCP_E_TORN (do not write this cycle), or a fatal NCP_E_MAGIC /
+ * NCP_E_NONCE / NCP_E_VERSION / NCP_E_DETACHED / NCP_E_CORRUPT (stop
+ * writing). Every write is still subject to the write guard (section 9.2). */
 int      ncp_host_poll(ncp_session *s);
 
 /* ---- Session: both roles ------------------------------------------------- */
@@ -296,11 +312,13 @@ int      ncp_host_poll(ncp_session *s);
 int      ncp_send(ncp_session *s, ncp_frame *f);
 
 /* Take the next frame from the inbound ring into buf (cap >= NCP_FRAME_MAX).
- * NCP_OK / NCP_GAP: frame delivered. NCP_E_EMPTY: nothing new.
- * NCP_E_TORN: frame not valid yet, not consumed (retry next poll).
+ * NCP_OK: frame delivered. NCP_E_EMPTY: nothing new.
+ * NCP_E_TORN: frame not valid yet (checksum, session or sequence number),
+ * not consumed; retry next poll. NCP_E_CORRUPT: still not valid after
+ * NCP_TORN_RETRIES polls.
  * NCP_E_TYPE / NCP_E_DIR / NCP_E_FLAGS / NCP_E_UTF8 / NCP_E_PROTO /
  * NCP_E_UNSUPPORTED / NCP_E_VERSION: frame consumed and rejected; f holds
- * its header; answer with ERROR. Duplicates are dropped silently. */
+ * its header; answer with ERROR. */
 int      ncp_recv(ncp_session *s, uint8_t *buf, size_t cap, ncp_frame *f);
 
 /* Publish own header: head, tail, epoch, heartbeat + 1, checksum last. */
@@ -308,6 +326,7 @@ int      ncp_commit(ncp_session *s);
 
 size_t   ncp_session_size(void);
 size_t   ncp_info_size(void);
+size_t   ncp_frame_size(void);
 void     ncp_session_info(const ncp_session *s, ncp_info *out);
 
 #ifdef __cplusplus

@@ -7,6 +7,7 @@ The shared library is built with `make -C lib/ncproto shared` before the
 tests load it (skipped when NCPROTO_LIB points at a prebuilt library).
 """
 
+import ctypes
 import os
 import re
 import shutil
@@ -33,28 +34,55 @@ def setUpModule():
     n.load()
 
 
+class FakeClock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
 class Link:
-    """Plays the USB link between a device Session and a host Session."""
+    """Plays the USB link between a device Session and a host Session.
+
+    Every host write goes through HostWriter. The device "renders a frame"
+    (commits, so its heartbeat moves) every 8 ms of fake time while alive.
+    """
 
     def __init__(self, dev_caps=n.CAP_DEBUG_INJECT | n.CAP_DEBUG_SCREENSHOT, epoch=0x5EED0001):
+        self.clock = FakeClock()
+        self.alive = True
+        self.next_frame = self.clock.t
         self.dev = n.Session.device(NONCE, dev_caps)
-        self.host = n.Session.host(self.dev.page0, NONCE, epoch)
-        self.written = None
         self.write_log = []
+        self.read_log = []
+        self.attach(epoch)
+
+    def attach(self, epoch):
+        self.host = n.Session.host(self.dev.page0, NONCE, epoch)
+        self.writer = n.HostWriter(self.host, self.read_page0, self.write_sector,
+                                   clock=self.clock, sleep=self.clock.sleep)
         self.h2d_write()
 
-    def h2d_write(self):
-        """The host writes its dirty sectors, each after a guard read."""
-        for offset, block in n.host_writes(self.written, self.host.host_area):
-            self.check_write_guard()
-            area = bytearray(self.dev.host_area)
-            area[offset - n.HOST_AREA_OFF:offset - n.HOST_AREA_OFF + n.PAGE_SIZE] = block
-            self.dev.load_host_area(bytes(area))
-            self.write_log.append(offset)
-        self.written = self.host.host_area
+    def read_page0(self):
+        self.clock.t += 0.0002                     # a read takes 0.2 ms
+        if self.alive and self.clock.t >= self.next_frame:
+            self.dev.commit()
+            self.next_frame = self.clock.t + 0.008
+        self.read_log.append(len(self.write_log))
+        return self.dev.page0
 
-    def check_write_guard(self):
-        assert n.write_ok(self.dev.page0, NONCE) == n.OK
+    def write_sector(self, offset, block):
+        self.clock.t += 0.0002
+        self.dev.write_sector(offset, block)
+        self.write_log.append(offset)
+
+    def h2d_write(self):
+        """The host writes its dirty sectors, each after a guarded read."""
+        self.writer.flush()
 
     def dev_cycle(self):
         r = self.dev.dev_poll()
@@ -101,7 +129,7 @@ class ConstantsTest(unittest.TestCase):
 
     def test_struct_sizes(self):
         lib = n.load()
-        self.assertEqual(lib.ncp_info_size(), 64)
+        self.assertEqual(lib.ncp_info_size(), 14 * 4)
         self.assertGreater(lib.ncp_session_size(), 0)
 
     def test_type_and_code_names(self):
@@ -192,15 +220,19 @@ class DocExamplesTest(unittest.TestCase):
     def test_frame_examples(self):
         text = DOC.read_text()
         pattern = re.compile(
-            r'<!-- ncp-example: type=(\S+) flags=(\S+) seq=(\S+) ref=(\S+) arg=(\S+) payload="([^"]*)" -->'
-            r'\s*```text\n(.*?)```', re.S)
+            r'<!-- ncp-example: nonce=(\S+) epoch=(\S+) type=(\S+) flags=(\S+) seq=(\S+) ref=(\S+) '
+            r'arg=(\S+) payload="([^"]*)" -->\s*```text\n(.*?)```', re.S)
         found = 0
         for m in pattern.finditer(text):
-            t, fl, seq, ref, arg = (int(m.group(i), 0) for i in range(1, 6))
-            frame = n.Frame(t, m.group(6).encode(), fl, ref, arg, seq)
-            shown = bytes.fromhex(m.group(7).replace("\n", " "))
-            with self.subTest(example=m.group(0)[:60]):
-                self.assertEqual(n.encode(frame), shown)
+            nonce, epoch, t, fl, seq, ref, arg = (int(m.group(i), 0) for i in range(1, 8))
+            frame = n.Frame(t, m.group(8).encode(), fl, ref, arg, seq)
+            shown = bytes.fromhex(m.group(9).replace("\n", " "))
+            seed = n.frame_seed(nonce, epoch)
+            with self.subTest(example=m.group(0)[:80]):
+                self.assertEqual(n.encode(frame, seed), shown)
+                # Independent check: CRC-32 of le32(nonce) le32(epoch) header[0:16] payload.
+                body = nonce.to_bytes(4, "little") + epoch.to_bytes(4, "little") + shown[:16] + shown[20:]
+                self.assertEqual(int.from_bytes(shown[16:20], "little"), zlib.crc32(body))
             found += 1
         self.assertEqual(found, 5)
 
@@ -310,7 +342,7 @@ class SessionTest(unittest.TestCase):
         _, frames, _ = link.host_cycle()
         self.assertEqual((frames[0].type, frames[0].ref, frames[0].arg), (n.T_DEBUG_SCREENSHOT, 5, 0))
         info = link.dev.info()
-        self.assertEqual((info.rx_gaps, info.rx_dups), (0, 0))
+        self.assertEqual(info.rx_torn, 0)
 
     def test_debug_frames_need_capability(self):
         link = Link(dev_caps=0)
@@ -345,21 +377,25 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(link.dev.page0, bytes(n.PAGE_SIZE))
         self.assertEqual(link.host.host_poll(link.dev.page0), n.E_MAGIC)
         self.assertIn(n.E_MAGIC, n.FATAL_HOST_POLL)
-        self.assertEqual(n.write_ok(link.dev.page0, NONCE), n.E_MAGIC)
+        self.assertEqual(n.write_ok(link.dev.page0, NONCE)[0], n.E_MAGIC)
+        with self.assertRaises(n.WriteRefused) as cm:
+            n.require_write_ok(link.dev.page0, NONCE)
+        self.assertEqual(cm.exception.code, n.E_MAGIC)
+        with self.assertRaises(n.WriteRefused):
+            link.host.commit()
+            link.h2d_write()
         self.assertEqual(n.mailbox_check(link.dev.page0, NONCE), n.E_MAGIC)
 
         relaunched = n.Session.device(NONCE + 1)
         self.assertEqual(link.host.host_poll(relaunched.page0), n.E_NONCE)
-        self.assertEqual(n.write_ok(relaunched.page0, NONCE), n.E_NONCE)
+        self.assertEqual(n.write_ok(relaunched.page0, NONCE)[0], n.E_NONCE)
 
     def test_daemon_restart_reattaches(self):
         link = Link(epoch=1)
         link.handshake()
         link.dev.send(n.Frame(n.T_PROMPT, b"lost", ref=1))
         link.dev.commit()
-        host2 = n.Session.host(link.dev.page0, NONCE, 2)
-        link.host, link.written = host2, None
-        link.h2d_write()
+        link.attach(2)
         r, _, _ = link.dev_cycle()
         self.assertEqual(r, n.NEW_PEER)
         self.assertEqual(link.dev.info().tx_seq, 1)
@@ -396,7 +432,7 @@ class SessionTest(unittest.TestCase):
         # Device sends a frame the host must reject: a PING with REPLY is fine,
         # so smuggle a wrong-direction frame by encoding it into the ring.
         frame = n.Frame(n.T_TEXT_DELTA, b"x", seq=link.dev.info().tx_seq)
-        data = n.encode(frame)
+        data = n.encode(frame, link.host.seed)
         mem = bytearray(link.dev.page0)
         head = int.from_bytes(mem[n.HDR_HEAD:n.HDR_HEAD + 4], "little")
         start = n.D2H_RING_OFF + head
@@ -409,6 +445,140 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(code, n.E_DIR)
         self.assertIn(code, n.REJECTED)
         self.assertEqual(f.type, n.T_TEXT_DELTA)
+
+
+class WriteGuardTest(unittest.TestCase):
+    """docs/protocol.md section 9.2: every host write needs a fresh page 0
+    read showing this session and a heartbeat seen moving within
+    WRITE_LIVE_MS."""
+
+    def test_every_write_follows_its_own_read(self):
+        link = Link()
+        link.handshake()
+        link.host.send(n.Frame(n.T_TEXT_DELTA, b"x" * 200, ref=1))
+        link.host.commit()
+        link.read_log.clear()
+        link.write_log.clear()
+        link.h2d_write()
+        self.assertEqual(link.write_log[-1], n.HOST_AREA_OFF + 6 * n.PAGE_SIZE)   # header page last
+        # Before write k there is at least one read made after write k-1.
+        for k in range(len(link.write_log)):
+            self.assertIn(k, link.read_log)
+
+    def test_frozen_heartbeat_refuses(self):
+        link = Link()
+        link.handshake()
+        link.alive = False                         # app exited: frame loop stopped
+        link.clock.t += 1.0
+        link.host.send(n.Frame(n.T_TEXT_DELTA, b"late", ref=1))
+        link.host.commit()
+        link.write_log.clear()
+        start = link.clock.t
+        with self.assertRaises(n.WriteRefused) as cm:
+            link.h2d_write()
+        self.assertIsNone(cm.exception.code)
+        self.assertEqual(link.write_log, [])
+        self.assertLessEqual(link.clock.t - start, 2 * n.WRITE_LIVE_MS / 1000 + 0.01)
+        # Magic and nonce alone would have passed.
+        self.assertEqual(n.write_ok(link.dev.page0, NONCE)[0], n.OK)
+        # The heartbeat moves again: the pending sectors go out.
+        link.alive = True
+        link.h2d_write()
+        _, frames, _ = link.dev_cycle()
+        self.assertEqual([f.payload for f in frames], [b"late"])
+
+    def test_change_must_be_recent(self):
+        clock = FakeClock()
+        dev = n.Session.device(NONCE)
+        guard = n.LivenessGuard(NONCE, clock=clock)
+        guard.observe(dev.page0)
+        self.assertFalse(guard.live())             # no change seen yet
+        clock.t += 1.0
+        dev.commit()
+        guard.observe(dev.page0)                   # changed, but reads 1 s apart
+        self.assertFalse(guard.live())
+        clock.t += 0.01
+        dev.commit()
+        guard.observe(dev.page0)
+        self.assertTrue(guard.live())
+        clock.t += n.WRITE_LIVE_MS / 1000 + 0.02
+        self.assertFalse(guard.live())
+        with self.assertRaises(n.WriteRefused):
+            guard.check()
+
+    def test_session_change_latches(self):
+        link = Link()
+        link.handshake()
+        link.dev = n.Session.device(NONCE + 7, buffer=None)   # relaunch, new nonce
+        link.host.commit()
+        with self.assertRaises(n.WriteRefused) as cm:
+            link.h2d_write()
+        self.assertEqual(cm.exception.code, n.E_NONCE)
+        self.assertEqual(link.writer.guard.refused, n.E_NONCE)
+        with self.assertRaises(n.WriteRefused):
+            link.h2d_write()                       # stays refused: rediscover
+
+    def test_partial_flush_resumes(self):
+        link = Link()
+        link.handshake()
+        for _ in range(6):
+            link.host.send(n.Frame(n.T_TEXT_DELTA, b"y" * 250, ref=1))
+        link.host.commit()
+        pending = [i for i, _ in link.writer.pending()]
+        self.assertGreater(len(pending), 2)
+        # Freeze the device after the first sector is written.
+        orig = link.write_sector
+
+        def write_then_freeze(offset, block):
+            orig(offset, block)
+            link.alive = False
+            link.clock.t += 1.0
+        link.writer.write_sector = write_then_freeze
+        link.write_log.clear()
+        with self.assertRaises(n.WriteRefused):
+            link.h2d_write()
+        self.assertEqual(len(link.write_log), 1)
+        link.writer.write_sector = orig
+        link.alive = True
+        link.write_log.clear()
+        link.h2d_write()
+        self.assertEqual(len(link.write_log), len(pending) - 1)
+        _, frames, _ = link.dev_cycle()
+        self.assertEqual(len(frames), 6)
+
+    def test_frame_layout_checked(self):
+        self.assertEqual(n.load().ncp_frame_size(), ctypes.sizeof(n._CFrame))
+
+
+class SessionBindingTest(unittest.TestCase):
+    def test_frame_from_other_session_is_torn(self):
+        a = n.encode(n.Frame(n.T_PROMPT, b"hi", seq=2, ref=1), n.frame_seed(NONCE, 1))
+        n.decode(a, n.frame_seed(NONCE, 1))
+        with self.assertRaises(n.NcprotoError) as cm:
+            n.decode(a, n.frame_seed(NONCE, 2))
+        self.assertEqual(cm.exception.code, n.E_TORN)
+
+    def test_stale_lap_frame_not_consumed(self):
+        """Reviewer scenario 1 through the binding: new header, old ring bytes."""
+        link = Link()
+        link.handshake()
+        for i in range(40):                        # 28-byte frames
+            link.dev.send(n.Frame(n.T_PROMPT, b"oldprmpt", ref=i + 1))
+            link.dev.commit()
+            link.host_cycle()
+            link.host_commit_write()
+            link.dev_cycle()
+        link.dev.commit()
+        old = link.dev.page0
+        link.dev.send(n.Frame(n.T_PROMPT, b"new!new!", ref=99))
+        link.dev.commit()
+        new = link.dev.page0
+        mixed = new[:n.HDR_SIZE] + old[n.HDR_SIZE:]
+        self.assertEqual(link.host.host_poll(mixed), n.OK)
+        self.assertEqual(link.host.recv(), (n.E_TORN, None))
+        self.assertEqual(link.host.host_poll(new), n.OK)
+        code, f = link.host.recv()
+        self.assertEqual((code, f.ref, f.payload), (n.OK, 99, b"new!new!"))
 
 
 if __name__ == "__main__":

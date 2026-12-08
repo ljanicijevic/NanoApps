@@ -187,7 +187,8 @@ static void test_constants(void)
     CHECK(NCP_FRAME_MAX <= NCP_D2H_RING_SIZE - 1);
     CHECK_EQ(NCP_HDR_CRC + 4, NCP_HDR_SIZE);
     CHECK_EQ(NCP_FRAME_CRC + 4, NCP_FRAME_HDR_SIZE);
-    CHECK_EQ(ncp_info_size(), 16 * 4);
+    CHECK_EQ(ncp_info_size(), 14 * 4);
+    CHECK_EQ(ncp_frame_size(), sizeof(ncp_frame));
     CHECK_EQ(ncp_session_size(), sizeof(ncp_session));
 }
 
@@ -235,10 +236,10 @@ static void test_frame_codec(void)
     for (i = 0; i < sizeof types; i++) {
         f = mkframe(types[i], 0, 0x11223344u, 0xA5A5u + (uint32_t)i, "h\xc3\xa9llo");
         f.seq = 0xFFFFFFF0u + (uint32_t)i;
-        n = ncp_frame_encode(buf, sizeof buf, &f);
+        n = ncp_frame_encode(buf, sizeof buf, &f, 0);
         CHECK_EQ(n, NCP_FRAME_HDR_SIZE + 6);
         memset(&g, 0, sizeof g);
-        CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g), n);
+        CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g, 0), n);
         CHECK_EQ(g.type, types[i]);
         CHECK_EQ(g.flags, 0);
         CHECK_EQ(g.len, 6);
@@ -249,17 +250,37 @@ static void test_frame_codec(void)
 
         /* zero-length payload */
         f = mkframe(types[i], 0, 1, 2, NULL);
-        n = ncp_frame_encode(buf, sizeof buf, &f);
+        n = ncp_frame_encode(buf, sizeof buf, &f, 0);
         CHECK_EQ(n, NCP_FRAME_HDR_SIZE);
-        CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g), NCP_FRAME_HDR_SIZE);
+        CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g, 0), NCP_FRAME_HDR_SIZE);
         CHECK_EQ(g.len, 0);
         CHECK_EQ(g.type, types[i]);
+    }
+
+    /* The seed binds a frame to its session: CRC-32 of le32(nonce) le32(epoch). */
+    {
+        const uint8_t sess[8] = { 0x78, 0x56, 0x34, 0x12, 0x01, 0x00, 0xED, 0x5E };
+        uint32_t sa = ncp_frame_seed(0x12345678u, 0x5EED0001u);
+        uint32_t sb = ncp_frame_seed(0x12345678u, 0x5EED0002u);
+        CHECK_EQ(sa, ncp_crc32(0, sess, 8));
+        f = mkframe(NCP_T_PROMPT, 0, 1, 0, "Hi");
+        f.seq = 2;
+        n = ncp_frame_encode(buf, sizeof buf, &f, sa);
+        CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g, sa), n);
+        CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g, sb), NCP_E_TORN);
+        CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g, 0), NCP_E_TORN);
+        {   /* CRC == crc32(session bytes || header 0..15 || payload) */
+            uint8_t all[8 + 16 + 2];
+            memcpy(all, sess, 8); memcpy(all + 8, buf, 16); memcpy(all + 24, buf + 20, 2);
+            CHECK_EQ(buf[16] | (buf[17] << 8) | (buf[18] << 16) | ((uint32_t)buf[19] << 24),
+                     ncp_crc32(0, all, sizeof all));
+        }
     }
 
     /* Exact layout of one frame (little-endian, offsets from the header). */
     f = mkframe(NCP_T_PROMPT, NCP_F_MORE, 0x01020304u, 0x0A0B0C0Du, "Hi");
     f.seq = 0x11121314u;
-    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f), 22);
+    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f, 0), 22);
     CHECK_EQ(buf[0], 0x02);
     CHECK_EQ(buf[1], 0x01);
     CHECK_EQ(buf[2], 2); CHECK_EQ(buf[3], 0);
@@ -277,46 +298,46 @@ static void test_frame_codec(void)
     f = mkframe(NCP_T_TEXT_DELTA, 0, 0, 0, NULL);
     f.payload = big;
     f.len = NCP_MAX_PAYLOAD;
-    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f), NCP_FRAME_MAX);
-    CHECK_EQ(ncp_frame_decode(buf, NCP_FRAME_MAX, &g), NCP_FRAME_MAX);
+    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f, 0), NCP_FRAME_MAX);
+    CHECK_EQ(ncp_frame_decode(buf, NCP_FRAME_MAX, &g, 0), NCP_FRAME_MAX);
     f.len = NCP_MAX_PAYLOAD + 1;
-    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f), NCP_E_TOO_BIG);
+    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f, 0), NCP_E_TOO_BIG);
     buf[2] = (NCP_MAX_PAYLOAD + 1) & 0xFF;
     buf[3] = (NCP_MAX_PAYLOAD + 1) >> 8;
-    CHECK_EQ(ncp_frame_decode(buf, sizeof buf, &g), NCP_E_TOO_BIG);
+    CHECK_EQ(ncp_frame_decode(buf, sizeof buf, &g, 0), NCP_E_TOO_BIG);
 
     /* Truncation and checksum damage read as torn. */
     f = mkframe(NCP_T_ERROR, 0, 0, NCP_ERR_BACKEND, "bad");
-    n = ncp_frame_encode(buf, sizeof buf, &f);
-    CHECK_EQ(ncp_frame_decode(buf, (size_t)n - 1, &g), NCP_E_TORN);
-    CHECK_EQ(ncp_frame_decode(buf, 19, &g), NCP_E_TORN);
+    n = ncp_frame_encode(buf, sizeof buf, &f, 0);
+    CHECK_EQ(ncp_frame_decode(buf, (size_t)n - 1, &g, 0), NCP_E_TORN);
+    CHECK_EQ(ncp_frame_decode(buf, 19, &g, 0), NCP_E_TORN);
     buf[21] ^= 1;
-    CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g), NCP_E_TORN);
+    CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g, 0), NCP_E_TORN);
 
     /* Encoder rejects bad type, flags, UTF-8, small buffer. */
     f = mkframe(0x0A, 0, 0, 0, "x");
-    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f), NCP_E_TYPE);
+    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f, 0), NCP_E_TYPE);
     f = mkframe(0, 0, 0, 0, "x");
-    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f), NCP_E_TYPE);
+    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f, 0), NCP_E_TYPE);
     f = mkframe(NCP_T_TEXT_DELTA, NCP_F_MORE, 0, 0, "x");
-    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f), NCP_E_FLAGS);
+    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f, 0), NCP_E_FLAGS);
     f = mkframe(NCP_T_PING, 0x80, 0, 0, NULL);
-    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f), NCP_E_FLAGS);
+    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f, 0), NCP_E_FLAGS);
     f = mkframe(NCP_T_PROMPT, 0, 0, 0, "\xc3(");
-    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f), NCP_E_UTF8);
+    CHECK_EQ(ncp_frame_encode(buf, sizeof buf, &f, 0), NCP_E_UTF8);
     f = mkframe(NCP_T_PROMPT, 0, 0, 0, "hello");
-    CHECK_EQ(ncp_frame_encode(buf, 24, &f), NCP_E_ARG);
+    CHECK_EQ(ncp_frame_encode(buf, 24, &f, 0), NCP_E_ARG);
 
     /* Decoder reports bad type / flags / UTF-8 behind a valid checksum. */
     f = mkframe(NCP_T_PROMPT, 0, 0, 0, "ok");
-    n = ncp_frame_encode(buf, sizeof buf, &f);
+    n = ncp_frame_encode(buf, sizeof buf, &f, 0);
     buf[0] = 0x0A;
     {
         uint32_t crc = ncp_crc32(ncp_crc32(0, buf, 16), buf + 20, 2);
         buf[16] = (uint8_t)crc; buf[17] = (uint8_t)(crc >> 8);
         buf[18] = (uint8_t)(crc >> 16); buf[19] = (uint8_t)(crc >> 24);
     }
-    CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g), NCP_E_TYPE);
+    CHECK_EQ(ncp_frame_decode(buf, (size_t)n, &g, 0), NCP_E_TYPE);
     CHECK_EQ(g.type, 0x0A);
 }
 
@@ -725,17 +746,17 @@ static void test_magic_nonce(void)
     CHECK_EQ(ncp_mailbox_check(p.hmb, 0), NCP_OK);
     CHECK_EQ(ncp_mailbox_check(p.hmb, 0xC0FFEE01u), NCP_OK);
     CHECK_EQ(ncp_mailbox_check(p.hmb, 0xC0FFEE02u), NCP_E_NONCE);
-    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE01u), NCP_OK);
-    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE02u), NCP_E_NONCE);
-    CHECK_EQ(ncp_host_write_ok(p.hmb, 0), NCP_E_ARG);
+    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE01u, NULL), NCP_OK);
+    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE02u, NULL), NCP_E_NONCE);
+    CHECK_EQ(ncp_host_write_ok(p.hmb, 0, NULL), NCP_E_ARG);
     fill(junk, sizeof junk, 3);
     CHECK_EQ(ncp_mailbox_check(junk, 0), NCP_E_MAGIC);             /* garbage */
-    CHECK_EQ(ncp_host_write_ok(junk, 0xC0FFEE01u), NCP_E_MAGIC);
+    CHECK_EQ(ncp_host_write_ok(junk, 0xC0FFEE01u, NULL), NCP_E_MAGIC);
     /* Magic intact but checksum broken: a torn read, retry. */
     memcpy(junk, p.hmb, NCP_PAGE_SIZE);
     junk[NCP_HDR_HEARTBEAT] ^= 0x40;
     CHECK_EQ(ncp_mailbox_check(junk, 0), NCP_E_TORN);
-    CHECK_EQ(ncp_host_write_ok(junk, 0xC0FFEE01u), NCP_OK);
+    CHECK_EQ(ncp_host_write_ok(junk, 0xC0FFEE01u, NULL), NCP_OK);
 
     /* Wrong nonce at attach; same epoch as already acknowledged. */
     memcpy(junk, p.hmb, sizeof junk);
@@ -753,7 +774,7 @@ static void test_magic_nonce(void)
     link_d2h(&p);
     CHECK_EQ(HOST(p.hmb, ncp_host_poll(&p.host)), NCP_E_MAGIC);
     CHECK_EQ(ncp_mailbox_check(p.hmb, 0), NCP_E_MAGIC);
-    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE01u), NCP_E_MAGIC);
+    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE01u, NULL), NCP_E_MAGIC);
     /* Cleared magic with an intact checksum (magic cleared, rest not yet). */
     {
         static pair q;
@@ -774,7 +795,7 @@ static void test_magic_nonce(void)
     CHECK_EQ(DEV(p.dmb, ncp_dev_init(&p.dev, p.dmb, 0xBEEF0002u, 0)), NCP_OK);
     link_d2h(&p);
     CHECK_EQ(HOST(p.hmb, ncp_host_poll(&p.host)), NCP_E_NONCE);
-    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE01u), NCP_E_NONCE);
+    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE01u, NULL), NCP_E_NONCE);
     /* The new app instance ignores the old host's header (wrong nonce). */
     CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_E_DETACHED);
     CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_E_DETACHED);
@@ -795,37 +816,345 @@ static void test_magic_nonce(void)
     }
 }
 
-/* Sequence gap and duplicate arriving through the ring. */
-static void test_seq_through_ring(void)
+/* A valid frame with an unexpected sequence number at the read position is
+ * a stale read or a broken writer: it is not consumed (torn), and after
+ * NCP_TORN_RETRIES polls the session is corrupt. Covers duplicate and gap. */
+static void seq_case(uint32_t forced_seq, uint32_t good_frames)
 {
     static pair p;
     uint8_t buf[NCP_FRAME_MAX];
     ncp_frame f, s;
+    uint32_t i, tail;
 
     pair_up(&p, 0, 0);
-    s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "one");
-    CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);       /* seq 2 */
-    p.host.tx_seq = 2;                                            /* force a duplicate */
-    s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "dup");
-    CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);       /* seq 2 again */
-    p.host.tx_seq = 7;                                            /* force a gap of 4 */
-    s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "seven");
-    CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);       /* seq 7 */
-    s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "eight");
-    CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);       /* seq 8 */
+    for (i = 0; i < good_frames; i++) {
+        s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "good");
+        CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);
+    }
+    p.host.tx_seq = forced_seq;
+    s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "bad seq");
+    CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);
     CHECK_EQ(host_to_dev(&p), NCP_OK);
+    for (i = 0; i < good_frames; i++)
+        CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_OK);
+    tail = p.dev.rx_tail;
+    for (i = 0; i < NCP_TORN_RETRIES; i++) {
+        CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_E_TORN);
+        CHECK_EQ(p.dev.rx_tail, tail);                       /* not consumed */
+        CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_OK);
+    }
+    CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_E_CORRUPT);
+    CHECK_EQ(p.dev.rx_tail, tail);
+    CHECK_EQ(info(&p.dev).rx_seq, 2 + good_frames);
+    CHECK_EQ(info(&p.dev).rx_torn, NCP_TORN_RETRIES + 1);
+}
 
-    CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_OK);
-    CHECK_EQ(f.seq, 2); CHECK(memcmp(f.payload, "one", 3) == 0);
-    CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_GAP);   /* dup dropped silently */
-    CHECK_EQ(f.seq, 7); CHECK(memcmp(f.payload, "seven", 5) == 0);
-    CHECK_EQ(info(&p.dev).rx_dups, 1);
-    CHECK_EQ(info(&p.dev).rx_gaps, 1);
-    CHECK_EQ(info(&p.dev).last_gap, 4);
-    CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_OK);
-    CHECK_EQ(f.seq, 8);
-    CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_E_EMPTY);
-    CHECK_EQ(info(&p.dev).rx_seq, 9);
+static void test_seq_through_ring(void)
+{
+    seq_case(2, 1);        /* duplicate of the frame just delivered */
+    seq_case(1, 3);        /* older */
+    seq_case(7, 1);        /* gap: 3..6 missing */
+    seq_case(0x80000000u, 0);
+}
+
+/* Reviewer scenario 1: the reader sees the producer's NEW header but OLD
+ * ring bytes at the new frame's position, and those bytes hold a valid frame
+ * of this session from the previous lap. Frame sizes divide the ring so the
+ * positions line up. Old or new state, never a mix. */
+static void test_stale_lap_d2h(void)
+{
+    static pair p;
+    static uint8_t oldp[NCP_PAGE_SIZE], newp[NCP_PAGE_SIZE], img[NCP_MAILBOX_SIZE];
+    static ncp_session h;
+    uint8_t buf[NCP_FRAME_MAX], tmp[NCP_FRAME_MAX];
+    ncp_frame f, s, g;
+    uint32_t i, k, pos, tail;
+
+    CHECK_EQ(NCP_D2H_RING_SIZE % 28, 0);
+    pair_up(&p, 0, 0);
+    for (i = 0; i < 40; i++) {                            /* 28-byte frames, 2.5 laps */
+        s = mkframe(NCP_T_PROMPT, 0, i + 1, 0, "oldprmpt");
+        CHECK_EQ(DEV(p.dmb, ncp_send(&p.dev, &s)), NCP_OK);
+        CHECK_EQ(dev_to_host(&p), NCP_OK);
+        CHECK_EQ(HOST(p.hmb, ncp_recv(&p.host, buf, sizeof buf, &f)), NCP_OK);
+        CHECK_EQ(host_to_dev(&p), NCP_OK);
+    }
+    DEV(p.dmb, ncp_commit(&p.dev));
+    memcpy(oldp, p.dmb, sizeof oldp);
+    pos = p.dev.tx_head;
+    s = mkframe(NCP_T_PROMPT, 0, 99, 0, "new!new!");
+    CHECK_EQ(DEV(p.dmb, ncp_send(&p.dev, &s)), NCP_OK);
+    DEV(p.dmb, ncp_commit(&p.dev));
+    memcpy(newp, p.dmb, sizeof newp);
+
+    /* Precondition: the old bytes at pos are a valid frame of this session. */
+    for (k = 0; k < 28; k++)
+        tmp[k] = oldp[NCP_D2H_RING_OFF + (pos + k) % NCP_D2H_RING_SIZE];
+    CHECK_EQ(ncp_frame_decode(tmp, 28, &g, p.dev.seed), 28);
+    CHECK_EQ(g.seq, s.seq - 16);
+
+    /* New header over old ring bytes. */
+    link_d2h(&p);
+    memcpy(img, p.hmb, sizeof img);
+    memcpy(img, oldp, NCP_PAGE_SIZE);
+    memcpy(img, newp, NCP_HDR_SIZE);
+    h = p.host;
+    h.mb = img;
+    tail = h.rx_tail;
+    CHECK_EQ(HOST(img, ncp_host_poll(&h)), NCP_OK);
+    CHECK_EQ(HOST(img, ncp_recv(&h, buf, sizeof buf, &f)), NCP_E_TORN);
+    CHECK_EQ(h.rx_tail, tail);
+    /* The true page on the next poll delivers the new frame. */
+    memcpy(img, newp, NCP_PAGE_SIZE);
+    CHECK_EQ(HOST(img, ncp_host_poll(&h)), NCP_OK);
+    CHECK_EQ(HOST(img, ncp_recv(&h, buf, sizeof buf, &f)), NCP_OK);
+    CHECK_EQ(f.seq, s.seq);
+    CHECK_EQ(f.ref, 99);
+    CHECK(memcmp(f.payload, "new!new!", 8) == 0);
+}
+
+static void test_stale_lap_h2d(void)
+{
+    static pair p;
+    static uint8_t olda[NCP_HOST_AREA_SIZE], newa[NCP_HOST_AREA_SIZE], img[NCP_MAILBOX_SIZE];
+    static ncp_session d;
+    uint8_t buf[NCP_FRAME_MAX], tmp[NCP_FRAME_MAX];
+    ncp_frame f, s, g;
+    uint32_t i, k, pos, tail;
+
+    CHECK_EQ(NCP_H2D_RING_SIZE % 22, 0);
+    pair_up(&p, 0, 0);
+    for (i = 0; i < 400; i++) {                           /* 22-byte frames, 2.5 laps */
+        s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "ol");
+        CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);
+        CHECK_EQ(host_to_dev(&p), NCP_OK);
+        CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_OK);
+        CHECK_EQ(dev_to_host(&p), NCP_OK);
+    }
+    HOST(p.hmb, ncp_commit(&p.host));
+    link_h2d(&p);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_OK);
+    memcpy(olda, p.hmb + NCP_HOST_AREA_OFF, sizeof olda);
+    pos = p.host.tx_head;
+    s = mkframe(NCP_T_TEXT_DELTA, 0, 2, 0, "nw");
+    CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);
+    HOST(p.hmb, ncp_commit(&p.host));
+    memcpy(newa, p.hmb + NCP_HOST_AREA_OFF, sizeof newa);
+
+    for (k = 0; k < 22; k++)
+        tmp[k] = olda[(pos + k) % NCP_H2D_RING_SIZE];
+    CHECK_EQ(ncp_frame_decode(tmp, 22, &g, p.host.seed), 22);
+    CHECK_EQ(g.seq, s.seq - 160);
+
+    memcpy(img, p.dmb, sizeof img);
+    memcpy(img + NCP_HOST_AREA_OFF, olda, sizeof olda);
+    memcpy(img + NCP_HOST_HDR_OFF, newa + (NCP_HOST_HDR_OFF - NCP_HOST_AREA_OFF), NCP_HDR_SIZE);
+    d = p.dev;
+    d.mb = img;
+    tail = d.rx_tail;
+    CHECK_EQ(DEV(img, ncp_dev_poll(&d)), NCP_OK);
+    CHECK_EQ(DEV(img, ncp_recv(&d, buf, sizeof buf, &f)), NCP_E_TORN);
+    CHECK_EQ(d.rx_tail, tail);
+    memcpy(img + NCP_HOST_AREA_OFF, newa, sizeof newa);
+    CHECK_EQ(DEV(img, ncp_dev_poll(&d)), NCP_OK);
+    CHECK_EQ(DEV(img, ncp_recv(&d, buf, sizeof buf, &f)), NCP_OK);
+    CHECK_EQ(f.seq, s.seq);
+    CHECK_EQ(f.ref, 2);
+}
+
+/* Reviewer scenarios 2 and 3: after a daemon restart, the new frame's
+ * position still holds a valid frame of the previous host epoch. Pass 0:
+ * the torn read hits the device HELLO; pass 1: after a clean HELLO
+ * exchange, it hits PROMPT xid 1. */
+static void test_old_epoch_d2h(void)
+{
+    static pair p;
+    static ncp_session h2, h;
+    static uint8_t img[NCP_MAILBOX_SIZE], oldp[NCP_PAGE_SIZE], newp[NCP_PAGE_SIZE];
+    uint8_t buf[NCP_FRAME_MAX], tmp[NCP_FRAME_MAX];
+    ncp_frame f, s, g;
+    uint32_t i, k, pos, old_seed;
+    int pass, r;
+
+    for (pass = 0; pass < 2; pass++) {
+        pair_up(&p, 0, 0);
+        old_seed = p.dev.seed;
+        for (i = 0; i < 30; i++) {
+            s = mkframe(NCP_T_PROMPT, 0, i + 1, 0, "oldprmpt");
+            CHECK_EQ(DEV(p.dmb, ncp_send(&p.dev, &s)), NCP_OK);
+            CHECK_EQ(dev_to_host(&p), NCP_OK);
+            CHECK_EQ(HOST(p.hmb, ncp_recv(&p.host, buf, sizeof buf, &f)), NCP_OK);
+            CHECK_EQ(host_to_dev(&p), NCP_OK);
+        }
+        DEV(p.dmb, ncp_commit(&p.dev));
+        /* Daemon restart. */
+        memcpy(img, p.dmb, sizeof img);
+        CHECK_EQ(HOST(img, ncp_host_attach(&h2, img, 0xC0FFEE01u, 0x2000, 0)), NCP_OK);
+        memcpy(p.dmb + NCP_HOST_AREA_OFF, img + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+        CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_NEW_PEER);
+        CHECK(p.dev.seed != old_seed);
+        if (pass == 1) {
+            s = mkframe(NCP_T_HELLO, 0, 0, 0, "ipodipod");
+            CHECK_EQ(DEV(p.dmb, ncp_send(&p.dev, &s)), NCP_OK);
+            DEV(p.dmb, ncp_commit(&p.dev));
+            memcpy(img, p.dmb, NCP_PAGE_SIZE);
+            CHECK_EQ(HOST(img, ncp_host_poll(&h2)), NCP_NEW_PEER);
+            CHECK_EQ(HOST(img, ncp_recv(&h2, buf, sizeof buf, &f)), NCP_OK);
+            s = mkframe(NCP_T_HELLO, 0, 0, 0, "host");
+            CHECK_EQ(HOST(img, ncp_send(&h2, &s)), NCP_OK);
+            HOST(img, ncp_commit(&h2));
+            memcpy(p.dmb + NCP_HOST_AREA_OFF, img + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+            CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_OK);
+            CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_OK);
+        }
+        DEV(p.dmb, ncp_commit(&p.dev));
+        memcpy(oldp, p.dmb, sizeof oldp);
+        pos = p.dev.tx_head;
+        s = pass ? mkframe(NCP_T_PROMPT, 0, 1, 0, "new!new!")
+                 : mkframe(NCP_T_HELLO, 0, 0, 0, "ipodipod");
+        CHECK_EQ(DEV(p.dmb, ncp_send(&p.dev, &s)), NCP_OK);
+        DEV(p.dmb, ncp_commit(&p.dev));
+        memcpy(newp, p.dmb, sizeof newp);
+
+        /* Precondition: an old-epoch frame sits at pos, valid under the old seed only. */
+        for (k = 0; k < 28; k++)
+            tmp[k] = oldp[NCP_D2H_RING_OFF + (pos + k) % NCP_D2H_RING_SIZE];
+        CHECK_EQ(ncp_frame_decode(tmp, 28, &g, old_seed), 28);
+        CHECK_EQ(g.type, NCP_T_PROMPT);
+        CHECK_EQ(ncp_frame_decode(tmp, 28, &g, p.dev.seed), NCP_E_TORN);
+
+        h = h2;
+        memcpy(img, oldp, NCP_PAGE_SIZE);
+        memcpy(img, newp, NCP_HDR_SIZE);
+        r = HOST(img, ncp_host_poll(&h));
+        CHECK(r == NCP_OK || r == NCP_NEW_PEER);
+        CHECK_EQ(HOST(img, ncp_recv(&h, buf, sizeof buf, &f)), NCP_E_TORN);
+        memcpy(img, newp, NCP_PAGE_SIZE);
+        CHECK_EQ(HOST(img, ncp_host_poll(&h)), NCP_OK);
+        CHECK_EQ(HOST(img, ncp_recv(&h, buf, sizeof buf, &f)), NCP_OK);
+        CHECK_EQ(f.type, s.type);
+        CHECK_EQ(f.seq, pass ? 2 : 1);
+        CHECK(memcmp(f.payload, s.payload, s.len) == 0);
+    }
+}
+
+static void test_old_epoch_h2d(void)
+{
+    static pair p;
+    static ncp_session h2, d;
+    static uint8_t img[NCP_MAILBOX_SIZE], olda[NCP_HOST_AREA_SIZE];
+    uint8_t buf[NCP_FRAME_MAX], tmp[NCP_FRAME_MAX];
+    ncp_frame f, s, g;
+    uint32_t i, k, pos, old_seed;
+
+    pair_up(&p, 0, 0);
+    old_seed = p.host.seed;
+    for (i = 0; i < 200; i++) {                           /* 22-byte frames */
+        s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "ol");
+        CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);
+        CHECK_EQ(host_to_dev(&p), NCP_OK);
+        CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_OK);
+        CHECK_EQ(dev_to_host(&p), NCP_OK);
+    }
+    /* Device memory still holds the old host's frames. */
+    memcpy(olda, p.dmb + NCP_HOST_AREA_OFF, sizeof olda);
+    /* Daemon restart, normal handshake. */
+    memcpy(img, p.dmb, sizeof img);
+    CHECK_EQ(HOST(img, ncp_host_attach(&h2, img, 0xC0FFEE01u, 0x2000, 0)), NCP_OK);
+    memcpy(p.dmb + NCP_HOST_AREA_OFF, img + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_NEW_PEER);
+    s = mkframe(NCP_T_HELLO, 0, 0, 0, "ipod");
+    CHECK_EQ(DEV(p.dmb, ncp_send(&p.dev, &s)), NCP_OK);
+    DEV(p.dmb, ncp_commit(&p.dev));
+    memcpy(img, p.dmb, NCP_PAGE_SIZE);
+    CHECK_EQ(HOST(img, ncp_host_poll(&h2)), NCP_NEW_PEER);
+    pos = h2.tx_head;
+    s = mkframe(NCP_T_HELLO, 0, 0, 0, "hi");              /* 22 bytes, on an old frame boundary */
+    CHECK_EQ(HOST(img, ncp_send(&h2, &s)), NCP_OK);
+    HOST(img, ncp_commit(&h2));
+
+    for (k = 0; k < 22; k++)
+        tmp[k] = olda[(pos + k) % NCP_H2D_RING_SIZE];
+    CHECK_EQ(ncp_frame_decode(tmp, 22, &g, old_seed), 22);
+    CHECK_EQ(ncp_frame_decode(tmp, 22, &g, h2.seed), NCP_E_TORN);
+
+    /* Device sees the new host header over the old host's ring bytes. */
+    d = p.dev;
+    memcpy(p.dmb + NCP_HOST_AREA_OFF, olda, sizeof olda);
+    memcpy(p.dmb + NCP_HOST_HDR_OFF, img + NCP_HOST_HDR_OFF, NCP_HDR_SIZE);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&d)), NCP_OK);
+    CHECK_EQ(DEV(p.dmb, ncp_recv(&d, buf, sizeof buf, &f)), NCP_E_TORN);
+    memcpy(p.dmb + NCP_HOST_AREA_OFF, img + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&d)), NCP_OK);
+    CHECK_EQ(DEV(p.dmb, ncp_recv(&d, buf, sizeof buf, &f)), NCP_OK);
+    CHECK_EQ(f.type, NCP_T_HELLO);
+    CHECK_EQ(f.seq, 1);
+}
+
+/* A replaced host that writes its header once more is not re-adopted. */
+static void test_retired_epoch(void)
+{
+    static pair p;
+    static ncp_session h2;
+    static uint8_t img[NCP_MAILBOX_SIZE], old_area[NCP_HOST_AREA_SIZE];
+    uint32_t e;
+
+    pair_up(&p, 0, 0);
+    HOST(p.hmb, ncp_commit(&p.host));
+    memcpy(old_area, p.hmb + NCP_HOST_AREA_OFF, sizeof old_area);
+    for (e = 0; e < NCP_RETIRED_EPOCHS; e++) {
+        memcpy(img, p.dmb, sizeof img);
+        CHECK_EQ(HOST(img, ncp_host_attach(&h2, img, 0xC0FFEE01u, 0x3000 + e, 0)), NCP_OK);
+        memcpy(p.dmb + NCP_HOST_AREA_OFF, img + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+        CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_NEW_PEER);
+        DEV(p.dmb, ncp_commit(&p.dev));
+        /* The first host writes again: ignored, the device stays with the new one. */
+        memcpy(p.dmb + NCP_HOST_AREA_OFF, old_area, sizeof old_area);
+        CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_E_DETACHED);
+        CHECK_EQ(info(&p.dev).epoch, 0x3000 + e);
+        CHECK_EQ(info(&p.dev).attached, 1);
+        memcpy(p.dmb + NCP_HOST_AREA_OFF, img + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+        CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_OK);
+    }
+}
+
+/* Teardown is instance-scoped and idempotent. */
+static void test_teardown_scope(void)
+{
+    static ncp_session a, b;
+    static uint8_t mb[NCP_MAILBOX_SIZE];
+    static uint8_t before[NCP_PAGE_SIZE];
+    int i, zero = 1;
+
+    CHECK_EQ(DEV(mb, ncp_dev_init(&a, mb, 0x1111, 0)), NCP_OK);
+    CHECK_EQ(DEV(mb, ncp_dev_init(&b, mb, 0x2222, 0)), NCP_OK);   /* relaunch reuses the block */
+    memcpy(before, mb, sizeof before);
+    DEV(mb, (ncp_dev_teardown(&a), 0));                           /* late teardown of instance a */
+    CHECK(memcmp(before, mb, sizeof before) == 0);
+    CHECK_EQ(ncp_mailbox_check(mb, 0x2222), NCP_OK);
+    DEV(mb, (ncp_dev_teardown(&b), 0));
+    for (i = 0; i < NCP_PAGE_SIZE; i++) zero &= mb[i] == 0;
+    CHECK(zero);
+    DEV(mb, (ncp_dev_teardown(&b), 0));                           /* idempotent */
+    CHECK_EQ(ncp_mailbox_check(mb, 0), NCP_E_MAGIC);
+}
+
+/* The write guard reports the heartbeat it read and checks the version. */
+static void test_write_guard(void)
+{
+    static pair p;
+    uint32_t hb = 0;
+
+    pair_up(&p, 0, 0);
+    link_d2h(&p);
+    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE01u, &hb), NCP_OK);
+    CHECK_EQ(hb, p.dev.heartbeat);
+    DEV(p.dmb, ncp_commit(&p.dev));
+    link_d2h(&p);
+    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE01u, &hb), NCP_OK);
+    CHECK_EQ(hb, p.dev.heartbeat);
+    p.hmb[NCP_HDR_VERSION] = 2;
+    CHECK_EQ(ncp_host_write_ok(p.hmb, 0xC0FFEE01u, &hb), NCP_E_VERSION);
 }
 
 static void test_oversize_and_empty_send(void)
@@ -868,15 +1197,15 @@ static void test_protocol_rules(void)
     ncp_frame f, s;
 
     /* Nothing but HELLO before our own HELLO. */
-    CHECK_EQ(ncp_dev_init(&d, dmb, 5, 0), NCP_OK);
+    CHECK_EQ(DEV(dmb, ncp_dev_init(&d, dmb, 5, 0)), NCP_OK);
     memcpy(hmb, dmb, NCP_PAGE_SIZE);
-    CHECK_EQ(ncp_host_attach(&h, hmb, 5, 1, 0), NCP_OK);
+    CHECK_EQ(HOST(hmb, ncp_host_attach(&h, hmb, 5, 1, 0)), NCP_OK);
     memcpy(dmb + NCP_HOST_AREA_OFF, hmb + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
-    CHECK_EQ(ncp_dev_poll(&d), NCP_NEW_PEER);
+    CHECK_EQ(DEV(dmb, ncp_dev_poll(&d)), NCP_NEW_PEER);
     s = mkframe(NCP_T_PROMPT, 0, 1, 0, "too early");
-    CHECK_EQ(ncp_send(&d, &s), NCP_E_PROTO);
+    CHECK_EQ(DEV(dmb, ncp_send(&d, &s)), NCP_E_PROTO);
     s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "wrong way");
-    CHECK_EQ(ncp_send(&d, &s), NCP_E_DIR);
+    CHECK_EQ(DEV(dmb, ncp_send(&d, &s)), NCP_E_DIR);
 
     /* Without the device's capability the host cannot send debug frames. */
     pair_up(&p, 0, 0);
@@ -898,7 +1227,7 @@ static void test_protocol_rules(void)
         uint8_t enc[NCP_FRAME_MAX];
         int n;
         bad.seq = p.host.tx_seq;
-        n = ncp_frame_encode(enc, sizeof enc, &bad);
+        n = ncp_frame_encode(enc, sizeof enc, &bad, p.host.seed);
         memcpy(p.hmb + NCP_H2D_RING_OFF + p.host.tx_head, enc, (size_t)n);
         p.host.tx_head += (uint32_t)n;
         p.host.tx_seq++;
@@ -914,7 +1243,7 @@ static void test_protocol_rules(void)
         int n;
         hello.seq = p.host.tx_seq;
         hello.arg = 2u << 16;
-        n = ncp_frame_encode(enc, sizeof enc, &hello);
+        n = ncp_frame_encode(enc, sizeof enc, &hello, p.host.seed);
         memcpy(p.hmb + NCP_H2D_RING_OFF + p.host.tx_head, enc, (size_t)n);
         p.host.tx_head += (uint32_t)n;
         p.host.tx_seq++;
@@ -923,22 +1252,22 @@ static void test_protocol_rules(void)
         CHECK_EQ(info(&p.dev).peer_version, 2);
     }
 
-    /* Receiving anything before the peer's HELLO is a protocol error. */
+    /* Receiving anything before the peer's HELLO is a protocol error:
+     * the host (d, h above, never acknowledged) writes a TEXT_DELTA with
+     * seq 1 straight into its ring. */
     {
-        static pair q;
-        pair_up(&q, 0, 0);
-        CHECK_EQ(DEV(q.dmb, ncp_dev_init(&q.dev, q.dmb, 0xC0FFEE01u, 0)), NCP_OK);
-        /* host keeps its epoch; device re-adopts it as new */
-        CHECK_EQ(host_to_dev(&q), NCP_NEW_PEER);
-        s = mkframe(NCP_T_HELLO, 0, 0, 0, NULL);
-        CHECK_EQ(DEV(q.dmb, ncp_send(&q.dev, &s)), NCP_OK);
-        CHECK_EQ(DEV(q.dmb, ncp_recv(&q.dev, buf, sizeof buf, &f)), NCP_E_EMPTY);
-        s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "stale stream");
-        CHECK_EQ(HOST(q.hmb, ncp_send(&q.host, &s)), NCP_OK);
-        HOST(q.hmb, ncp_commit(&q.host));
-        link_h2d(&q);
-        CHECK_EQ(DEV(q.dmb, ncp_dev_poll(&q.dev)), NCP_OK);
-        CHECK_EQ(DEV(q.dmb, ncp_recv(&q.dev, buf, sizeof buf, &f)), NCP_E_PROTO);
+        ncp_frame early = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "no hello");
+        uint8_t enc[NCP_FRAME_MAX];
+        int n;
+        early.seq = 1;
+        n = ncp_frame_encode(enc, sizeof enc, &early, h.seed);
+        memcpy(hmb + NCP_H2D_RING_OFF + h.tx_head, enc, (size_t)n);
+        h.tx_head += (uint32_t)n;
+        HOST(hmb, ncp_commit(&h));
+        memcpy(dmb + NCP_HOST_AREA_OFF, hmb + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+        CHECK_EQ(DEV(dmb, ncp_dev_poll(&d)), NCP_OK);
+        CHECK_EQ(DEV(dmb, ncp_recv(&d, buf, sizeof buf, &f)), NCP_E_PROTO);
+        CHECK_EQ(f.type, NCP_T_TEXT_DELTA);
     }
 }
 
@@ -1067,18 +1396,18 @@ static void test_args(void)
     static uint8_t mb[NCP_MAILBOX_SIZE];
     ncp_info i;
 
-    CHECK_EQ(ncp_dev_init(&s, mb, 0, 0), NCP_E_ARG);
-    CHECK_EQ(ncp_dev_init(&s, NULL, 1, 0), NCP_E_ARG);
-    CHECK_EQ(ncp_dev_init(&s, mb, 1, 0x10000), NCP_E_ARG);
-    CHECK_EQ(ncp_host_attach(&s, mb, 1, 1, 0), NCP_E_MAGIC);  /* no device header */
+    CHECK_EQ(DEV(mb, ncp_dev_init(&s, mb, 0, 0)), NCP_E_ARG);
+    CHECK_EQ(DEV(mb, ncp_dev_init(&s, NULL, 1, 0)), NCP_E_ARG);
+    CHECK_EQ(DEV(mb, ncp_dev_init(&s, mb, 1, 0x10000)), NCP_E_ARG);
+    CHECK_EQ(HOST(mb, ncp_host_attach(&s, mb, 1, 1, 0)), NCP_E_MAGIC);  /* no device header */
     memset(&s, 0, sizeof s);
-    CHECK_EQ(ncp_commit(&s), NCP_E_ARG);
-    CHECK_EQ(ncp_dev_poll(&s), NCP_E_ARG);
-    CHECK_EQ(ncp_host_poll(&s), NCP_E_ARG);
+    CHECK_EQ(DEV(mb, ncp_commit(&s)), NCP_E_ARG);
+    CHECK_EQ(DEV(mb, ncp_dev_poll(&s)), NCP_E_ARG);
+    CHECK_EQ(HOST(mb, ncp_host_poll(&s)), NCP_E_ARG);
     ncp_session_info(&s, &i);
     CHECK_EQ(i.role, 0);
-    CHECK_EQ(ncp_dev_init(&s, mb, 1, 0), NCP_OK);
-    CHECK_EQ(ncp_host_poll(&s), NCP_E_ARG);                  /* wrong role */
+    CHECK_EQ(DEV(mb, ncp_dev_init(&s, mb, 1, 0)), NCP_OK);
+    CHECK_EQ(HOST(mb, ncp_host_poll(&s)), NCP_E_ARG);        /* wrong role */
     CHECK_EQ(ncp_mailbox_check(mb, 1), NCP_OK);
     ncp_session_info(&s, &i);
     CHECK_EQ(i.role, NCP_ROLE_DEVICE);
@@ -1100,6 +1429,13 @@ int main(void)
     test_persistent_torn();
     test_magic_nonce();
     test_seq_through_ring();
+    test_stale_lap_d2h();
+    test_stale_lap_h2d();
+    test_old_epoch_d2h();
+    test_old_epoch_h2d();
+    test_retired_epoch();
+    test_teardown_scope();
+    test_write_guard();
     test_oversize_and_empty_send();
     test_protocol_rules();
     test_reattach();

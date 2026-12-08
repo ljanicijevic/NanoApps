@@ -249,7 +249,16 @@ static int frame_valid(const ncp_frame *f)
     return NCP_OK;
 }
 
-static void frame_hdr(uint8_t h[NCP_FRAME_HDR_SIZE], const ncp_frame *f)
+uint32_t ncp_frame_seed(uint32_t nonce, uint32_t epoch)
+{
+    uint8_t b[8];
+
+    wr32(b, nonce);
+    wr32(b + 4, epoch);
+    return ncp_crc32(0, b, sizeof b);
+}
+
+static void frame_hdr(uint8_t h[NCP_FRAME_HDR_SIZE], const ncp_frame *f, uint32_t seed)
 {
     uint32_t crc;
 
@@ -259,12 +268,12 @@ static void frame_hdr(uint8_t h[NCP_FRAME_HDR_SIZE], const ncp_frame *f)
     wr32(h + NCP_FRAME_SEQ, f->seq);
     wr32(h + NCP_FRAME_REF, f->ref);
     wr32(h + NCP_FRAME_ARG, f->arg);
-    crc = ncp_crc32(0, h, NCP_FRAME_CRC);
+    crc = ncp_crc32(seed, h, NCP_FRAME_CRC);
     crc = ncp_crc32(crc, f->payload, f->len);
     wr32(h + NCP_FRAME_CRC, crc);
 }
 
-int ncp_frame_encode(uint8_t *out, size_t cap, const ncp_frame *f)
+int ncp_frame_encode(uint8_t *out, size_t cap, const ncp_frame *f, uint32_t seed)
 {
     int r;
 
@@ -275,13 +284,13 @@ int ncp_frame_encode(uint8_t *out, size_t cap, const ncp_frame *f)
         return r;
     if (cap < (size_t)NCP_FRAME_HDR_SIZE + f->len)
         return NCP_E_ARG;
-    frame_hdr(out, f);
+    frame_hdr(out, f, seed);
     if (f->len)
         memcpy(out + NCP_FRAME_HDR_SIZE, f->payload, f->len);
     return NCP_FRAME_HDR_SIZE + f->len;
 }
 
-int ncp_frame_decode(const uint8_t *in, size_t avail, ncp_frame *f)
+int ncp_frame_decode(const uint8_t *in, size_t avail, ncp_frame *f, uint32_t seed)
 {
     uint16_t len;
     uint32_t crc;
@@ -295,7 +304,7 @@ int ncp_frame_decode(const uint8_t *in, size_t avail, ncp_frame *f)
         return NCP_E_TOO_BIG;
     if (avail < (size_t)NCP_FRAME_HDR_SIZE + len)
         return NCP_E_TORN;
-    crc = ncp_crc32(0, in, NCP_FRAME_CRC);
+    crc = ncp_crc32(seed, in, NCP_FRAME_CRC);
     crc = ncp_crc32(crc, in + NCP_FRAME_HDR_SIZE, len);
     if (crc != rd32(in + NCP_FRAME_CRC))
         return NCP_E_TORN;
@@ -376,13 +385,21 @@ int ncp_mailbox_check(const uint8_t *page0, uint32_t nonce)
     return NCP_OK;
 }
 
-int ncp_host_write_ok(const uint8_t *page0, uint32_t nonce)
+int ncp_host_write_ok(const uint8_t *page0, uint32_t nonce, uint32_t *heartbeat)
 {
+    const uint8_t *h;
+
     if (!page0 || nonce == 0)
         return NCP_E_ARG;
-    if (rd32(page0 + NCP_DEV_HDR_OFF + NCP_HDR_MAGIC) != NCP_DEV_MAGIC)
+    h = page0 + NCP_DEV_HDR_OFF;
+    if (heartbeat)
+        *heartbeat = rd32(h + NCP_HDR_HEARTBEAT);
+    if (rd32(h + NCP_HDR_MAGIC) != NCP_DEV_MAGIC)
         return NCP_E_MAGIC;
-    if (rd32(page0 + NCP_DEV_HDR_OFF + NCP_HDR_NONCE) != nonce)
+    if (rd16(h + NCP_HDR_VERSION) != NCP_PROTO_VERSION ||
+        rd16(h + NCP_HDR_PAGES) != NCP_MAILBOX_PAGES)
+        return NCP_E_VERSION;
+    if (rd32(h + NCP_HDR_NONCE) != nonce)
         return NCP_E_NONCE;
     return NCP_OK;
 }
@@ -430,15 +447,24 @@ static void reset_stream(ncp_session *s)
     s->rx_seq = 1;
     s->peer_version = 0;
     s->peer_caps = 0;
-    s->rx_gaps = 0;
-    s->rx_dups = 0;
-    s->last_gap = 0;
+    s->seed = ncp_frame_seed(s->nonce, s->epoch);
+    s->rx_torn = 0;
     s->torn_tail = 0;
     s->torn_count = 0;
     s->state &= ~(ST_HELLO_TX | ST_HELLO_RX | ST_TORN_POLL);
 }
 
 /* ---- Device role --------------------------------------------------------- */
+
+static int epoch_retired(const ncp_session *s, uint32_t epoch)
+{
+    uint32_t i;
+
+    for (i = 0; i < NCP_RETIRED_EPOCHS; i++)
+        if (s->retired[i] == epoch)
+            return 1;
+    return 0;
+}
 
 int ncp_dev_init(ncp_session *s, uint8_t *mb, uint32_t nonce, uint32_t caps)
 {
@@ -480,10 +506,17 @@ int ncp_dev_poll(ncp_session *s)
     }
     if (v.head >= NCP_H2D_RING_SIZE || v.tail >= NCP_D2H_RING_SIZE || v.epoch == 0)
         return NCP_E_CORRUPT;
+    if (epoch_retired(s, v.epoch))
+        return NCP_E_DETACHED;         /* a replaced host wrote once more: ignore it */
 
     if (!(s->state & ST_ATTACHED) || v.epoch != s->epoch) {
         /* New host session: adopt its view of both rings. Anything we had
-         * queued for an earlier host is dropped. */
+         * queued for an earlier host is dropped, and that host's epoch is
+         * never adopted again. */
+        if (s->epoch != 0) {
+            s->retired[s->retired_next] = s->epoch;
+            s->retired_next = (s->retired_next + 1) & (NCP_RETIRED_EPOCHS - 1);
+        }
         s->epoch = v.epoch;
         s->rx_tail = v.head;
         s->peer_head = v.head;
@@ -506,8 +539,12 @@ void ncp_dev_teardown(ncp_session *s)
 {
     if (!s || !s->mb || s->role != NCP_ROLE_DEVICE)
         return;
-    wr32(s->mb + NCP_HDR_MAGIC, 0);    /* magic first */
-    memset(s->mb + 4, 0, NCP_DEV_AREA_SIZE - 4);
+    /* Instance-scoped: a late teardown from an earlier app instance must not
+     * clear a session a later instance started in the same block. */
+    if (s->nonce != 0 && rd32(s->mb + NCP_DEV_HDR_OFF + NCP_HDR_NONCE) == s->nonce) {
+        wr32(s->mb + NCP_HDR_MAGIC, 0);    /* magic first */
+        memset(s->mb + 4, 0, NCP_DEV_AREA_SIZE - 4);
+    }
     s->state = 0;
 }
 
@@ -630,7 +667,7 @@ int ncp_send(ncp_session *s, ncp_frame *f)
         return NCP_E_FULL;
 
     out.seq = s->tx_seq;
-    frame_hdr(h, &out);
+    frame_hdr(h, &out, s->seed);
     ring_put(tx_ring(s), size, s->tx_head, h, NCP_FRAME_HDR_SIZE);
     ring_put(tx_ring(s), size, ring_adv(s->tx_head, NCP_FRAME_HDR_SIZE, size),
              out.payload, out.len);
@@ -648,6 +685,7 @@ static int torn(ncp_session *s)
     if (s->state & ST_TORN_POLL)
         return NCP_E_TORN;             /* already counted since the last poll */
     s->state |= ST_TORN_POLL;
+    s->rx_torn++;
     if (s->torn_count && s->torn_tail == s->rx_tail) {
         s->torn_count++;
     } else {
@@ -669,10 +707,10 @@ int ncp_recv(ncp_session *s, uint8_t *buf, size_t cap, ncp_frame *f)
     ring = rx_ring(s);
     size = rx_size(s);
 
-    for (;;) {
+    {
         uint32_t used = ncp_ring_used(s->peer_head, s->rx_tail, size);
-        uint32_t len, gap = 0, peer;
-        int r, st, d;
+        uint32_t len, expected, peer;
+        int r, d;
 
         if (used == 0)
             return NCP_E_EMPTY;
@@ -684,22 +722,22 @@ int ncp_recv(ncp_session *s, uint8_t *buf, size_t cap, ncp_frame *f)
             return torn(s);
         ring_get(ring, size, ring_adv(s->rx_tail, NCP_FRAME_HDR_SIZE, size),
                  buf + NCP_FRAME_HDR_SIZE, len);
-        r = ncp_frame_decode(buf, NCP_FRAME_HDR_SIZE + len, f);
+        r = ncp_frame_decode(buf, NCP_FRAME_HDR_SIZE + len, f, s->seed);
         if (r == NCP_E_TORN || r == NCP_E_TOO_BIG || r == NCP_E_ARG)
+            return torn(s);            /* incomplete, or from another session */
+
+        /* The rings deliver every frame exactly once and in order, so the
+         * frame at our tail must carry exactly the next sequence number. A
+         * valid frame with any other number is a stale lap read under a new
+         * header (or a broken writer): leave it, as for a torn read. */
+        expected = s->rx_seq;
+        if (ncp_seq_check(&expected, f->seq, NULL) != NCP_SEQ_OK)
             return torn(s);
 
-        /* The frame checksum is valid: consume it whatever it contains. */
+        /* Checksum and sequence are right: consume it whatever it contains. */
         s->torn_count = 0;
+        s->rx_seq = expected;
         s->rx_tail = ring_adv(s->rx_tail, NCP_FRAME_HDR_SIZE + len, size);
-        st = ncp_seq_check(&s->rx_seq, f->seq, &gap);
-        if (st == NCP_SEQ_DUP) {
-            s->rx_dups++;
-            continue;
-        }
-        if (st == NCP_SEQ_GAP) {
-            s->rx_gaps++;
-            s->last_gap = gap;
-        }
         if (r < 0)
             return r;                  /* NCP_E_TYPE, NCP_E_FLAGS, NCP_E_UTF8 */
         peer = s->role == NCP_ROLE_DEVICE ? NCP_ROLE_HOST : NCP_ROLE_DEVICE;
@@ -719,7 +757,7 @@ int ncp_recv(ncp_session *s, uint8_t *buf, size_t cap, ncp_frame *f)
             ((f->type == NCP_T_DEBUG_INJECT && !(s->caps & NCP_CAP_DEBUG_INJECT)) ||
              (f->type == NCP_T_DEBUG_SCREENSHOT && !(s->caps & NCP_CAP_DEBUG_SCREENSHOT))))
             return NCP_E_UNSUPPORTED;
-        return st == NCP_SEQ_GAP ? NCP_GAP : NCP_OK;
+        return NCP_OK;
     }
 }
 
@@ -746,6 +784,11 @@ size_t ncp_info_size(void)
     return sizeof(ncp_info);
 }
 
+size_t ncp_frame_size(void)
+{
+    return sizeof(ncp_frame);
+}
+
 void ncp_session_info(const ncp_session *s, ncp_info *out)
 {
     if (!out)
@@ -765,8 +808,6 @@ void ncp_session_info(const ncp_session *s, ncp_info *out)
     out->rx_used = ncp_ring_used(s->peer_head, s->rx_tail, rx_size(s));
     out->tx_seq = s->tx_seq;
     out->rx_seq = s->rx_seq;
-    out->rx_gaps = s->rx_gaps;
-    out->rx_dups = s->rx_dups;
-    out->last_gap = s->last_gap;
+    out->rx_torn = s->rx_torn;
     out->hello_rx = (s->state & ST_HELLO_RX) ? 1u : 0u;
 }

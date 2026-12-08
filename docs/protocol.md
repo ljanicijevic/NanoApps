@@ -15,9 +15,13 @@ The key words MUST, MUST NOT, SHOULD and MAY are used in their RFC 2119 sense.
 
 ## 2. The mailbox
 
-The mailbox is one block of `NCP_MAILBOX_SIZE` = 4096 bytes (8 sectors) inside the app's heap.
+The mailbox is one block of `NCP_MAILBOX_SIZE` = 4096 bytes (8 sectors) in the OS heap.
 
 - The app allocates at least 4096 + 511 bytes with `hb_os_alloc` and places the mailbox at the first 512-byte-aligned address inside the block, so every page is exactly one sector.
+- The block MUST come from the app's own `hb_os_alloc` call. It MUST NOT be the app's `HB_APP_AUX_BLOCK` and MUST NOT live in the app's arena or `.bss`. When the app exits, the resident runs the surface teardown twice: the first call stops the frame callback and moves the aux block to "pending free", and the second call frees it. The app's `prepare_unload` runs only later, at the next launch or Home refresh (`system/silver_resident/silver_resident.c`, `hb_surface_teardown`, `hb_app_launch`, `hb_refresh_apps`; measured in `docs/link.md`). A mailbox in the aux block is therefore freed, and can be reused by the OS, while its magic and nonce still read as valid.
+- The app MUST NOT free the mailbox block while the iPod stays booted. A host write that passed its guard just before the app exited then still lands in memory the app owns (section 9.2).
+- **Reuse on relaunch.** The app MAY reuse its block on a later launch, re-initialised with `ncp_dev_init` and a new nonce, but only when it has proof that the block was allocated **in the current boot**. The only acceptable proof is a record made in the current boot: the app's own `NCMB` entry in the current trace ring (as `apps/nclink` does), or a slot kept by the resident for this purpose. Nothing read from memory or flash proves it on its own. The trace ring's boot sequence restarts at 1 whenever no earlier ring survives (`sdk/hb_trace.c`, `hb_trace_find_previous`; the resident's entry code attaches with that value + 1). The boot-report heap figures repeat from boot to boot. DRAM keeps its contents across a panic reboot. So a stored address plus nonce plus "boot identifier", or a magic and nonce found at an address, can all match on a later boot while that memory belongs to the OS. Without proof the app allocates a new block and accepts the leak of the old one (one block per launch, until reboot). How the app finds its current-boot record is the device transport's concern (P1-07).
+- The mailbox exists only while the app runs, which is only while the iPod is ejected (cabled or not). Entering USB Connected mode exits the app: the frame loop stops at once (`docs/link.md`), and the host's write guard (section 9.2) then refuses every write.
 - Page 0 is **device-owned**: only the device writes it. Pages 1 to 7 are the **host area**: only the host writes them. The device never stores to pages 1 to 7 and the host never writes sector 0. This matters because host writes are whole sectors: a host write to page 0 would overwrite device state with a stale copy.
 - The app publishes the mailbox with `hb_trace_log("NCMB", address, nonce)`. The daemon finds that entry in the trace ring (as `./start trace` does), reads page 0 at `address` and calls `ncp_mailbox_check(page0, nonce)`. P1-02 may replace the trace-ring handshake with a better slot; nothing below depends on how the address is found.
 
@@ -30,7 +34,7 @@ The mailbox is one block of `NCP_MAILBOX_SIZE` = 4096 bytes (8 sectors) inside t
 | 512 (`0x200`) | 3520 | 1 to 7 | host | H2D ring: host-to-device frames |
 | 4032 (`0xFC0`) | 64 | 7 | host | Host header (section 3) |
 
-The host header sits at the very end of the mailbox, so that in a host write cycle the header sector (page 7) is naturally the last sector written. The device header sits at the very start of page 0, so that a host read, which copies the page from low to high addresses, sees the header before the ring bytes it describes.
+The host header sits at the very end of the mailbox, so that in a host write cycle the header sector (page 7) is naturally the last sector written. Nothing assumes in which order a reader's copy of a page takes its bytes: correctness rests on the checksums and the sequence rule of section 8 alone.
 
 ## 3. Side headers
 
@@ -86,7 +90,9 @@ Every frame is a 20-byte header followed by `len` payload bytes.
 | 4 | u32 | seq | Sequence number (section 10) |
 | 8 | u32 | ref | What this frame refers to: an exchange id, a token, or 0 (section 6) |
 | 12 | u32 | arg | Type-specific argument: status, error code, capabilities (section 6) |
-| 16 | u32 | crc | CRC-32 of header bytes 0 to 15, continued over the payload |
+| 16 | u32 | crc | CRC-32 of the 8 session bytes `le32(nonce) le32(epoch)`, then header bytes 0 to 15, then the payload |
+
+The 8 session bytes are not transmitted. They bind each frame to one session: the device nonce and the host epoch the two sides share (section 9). A frame left in a ring by an earlier session, or by an earlier app instance, fails the checksum under the current session. `ncp_frame_seed(nonce, epoch)` is the CRC-32 of those 8 bytes; it is the seed `ncp_frame_encode` and `ncp_frame_decode` continue from (seed 0 encodes an unbound frame, for tests only).
 
 `NCP_FRAME_MAX` = 276 bytes is the largest frame. A sender MUST NOT send a payload longer than 256 bytes (`ncp_send` and `ncp_frame_encode` return `NCP_E_TOO_BIG` and write nothing). A zero-length payload is valid for every type.
 
@@ -121,64 +127,76 @@ The library enforces the direction column: `ncp_send` refuses a type the sender'
 
 Each side writes its payload first and its counter last. Concretely:
 
-- **Device.** `ncp_send` writes the frame bytes into the D2H ring. `ncp_commit` then rewrites the 64-byte device header with the new `head`, `tail`, `epoch`, the incremented `heartbeat` and the checksum. The two happen in program order on the device CPU. If the USB read path does not see CPU stores directly (for example a DMA read past a write-back cache), the device transport cleans the data cache for page 0 after each commit; P1-07 determines whether that is needed.
-- **Host.** `ncp_send` writes frame bytes into the host's image of the H2D ring and `ncp_commit` rewrites the host header in the image. The host then writes the changed ring sectors first, in ascending order, and the header sector (page 7) last, one sector per SCSI write. `host_writes(previous, current)` in the Python binding returns exactly that list. Page 7 also holds ring bytes 3520 to 4031 of the mailbox; they go out with the header in that last write, which is safe because the frame checksum covers them.
+- **Device.** `ncp_send` writes the frame bytes into the D2H ring. `ncp_commit` then rewrites the 64-byte device header with the new `head`, `tail`, `epoch`, the incremented `heartbeat` and the checksum. The two happen in program order on the device CPU, but nothing here relies on another observer seeing them in that order (section 8). If the USB path does not see CPU stores directly, or the CPU does not see host writes directly (a write-back data cache), the device transport cleans the data cache for page 0 after each commit and invalidates it for pages 1 to 7 before each poll. P1-07 determines whether that is needed; `docs/link.md` suggests it is.
+- **Host.** `ncp_send` writes frame bytes into the host's image of the H2D ring and `ncp_commit` rewrites the host header in the image. The host then writes the changed ring sectors first, in ascending order, and the header sector (page 7) last, one sector per SCSI write, each after its own guard read (section 9.2). `HostWriter.flush()` in the Python binding does exactly this. Page 7 also holds mailbox bytes 3584 to 4031 (H2D ring offsets 3072 to 3519); they go out with the header in that last write, which is safe because the frame checksum covers them.
 - **Init.** `ncp_dev_init` clears the magic, zeroes the rest of page 0, writes the header without the magic, and writes the magic last.
-- **Teardown.** `ncp_dev_teardown` clears the magic first, then zeroes the rest of page 0.
+- **Teardown.** `ncp_dev_teardown` clears the magic first, then zeroes the rest of page 0, but only if page 0 still carries this session's nonce (section 9.1).
 
 ## 8. Torn reads
 
 The reader of a page MUST assume that any read may mix bytes from before and after a concurrent write, at any granularity. The rule that follows: **a reader acts on the old state or on the new state, never on a mix.**
 
 1. The reader takes a copy of the peer header and validates it (section 3). If the checksum fails, it keeps its previous view of the peer (`NCP_E_TORN`) and tries again on its next poll.
-2. The reader only reads frames between its own `tail` and the peer's validated `head`. Each frame is copied out of the ring and its frame checksum verified before anything in it is used. If the checksum fails, or the header claims more bytes than the published `head` covers, the frame is not consumed and `ncp_recv` returns `NCP_E_TORN`; the next poll reads it again.
-3. A frame that still fails after `NCP_TORN_RETRIES` = 3 further polls at the same position cannot be a torn read: `ncp_recv` returns `NCP_E_CORRUPT` and the session is broken (section 9.3).
+2. The reader only reads frames between its own `tail` and the peer's validated `head`. Each frame is copied out of the ring and checked before anything in it is used. The frame is **not consumed**, and `ncp_recv` returns `NCP_E_TORN`, if any of these holds:
+   - its header claims more bytes than the published `head` covers, or a payload over 256 bytes;
+   - its checksum fails under the current session's seed (section 5.1). This catches bytes still being written, and a frame left at that position by an earlier session (an earlier host epoch or app instance);
+   - its sequence number is not exactly the one expected next (section 10). This catches a valid frame of the current session left at that position by the previous lap of the ring: a new header read together with old ring bytes, for example through a stale cache line.
 
-The test suite checks this rule by building every prefix/suffix split and thousands of random byte mixes of a page before and after a write, and by mixing whole sectors of the host area.
+   The next poll reads the same position again.
+3. A position that still fails after `NCP_TORN_RETRIES` = 32 further polls is not a torn read: `ncp_recv` returns `NCP_E_CORRUPT` and the session is broken (section 9.3). At the device's frame rate (about 120 polls a second) 32 polls take about 270 ms; at the host's 20 ms streaming poll interval, about 640 ms. Both are well beyond the 23 ms worst echo `docs/link.md` measured.
+
+The test suite checks this rule with every prefix/suffix split and thousands of random byte mixes of a page before and after a write, with mixes of whole host sectors, and with the two cases where the old bytes form a valid frame: a frame of the previous lap and a frame of the previous host epoch at the new frame's position, in both rings, using frame sizes that divide the ring (28 bytes for D2H, 22 for H2D) so the positions line up.
 
 ## 9. Session lifecycle
 
 ### 9.1 Device
 
-1. Allocate and align the block, then `ncp_dev_init(&s, mb, nonce, caps)`. The nonce MUST be non-zero and SHOULD be random (for example a timer value mixed with the address). A new nonce MUST be used every time the mailbox is initialised.
+1. Obtain the block (section 2: a new `hb_os_alloc` block, or this boot's own block from an earlier launch), then `ncp_dev_init(&s, mb, nonce, caps)`. The nonce MUST be non-zero and SHOULD be random (for example a timer value mixed with the address). A new nonce MUST be used every time the mailbox is initialised.
 2. Publish `NCMB` (address, nonce) in the trace ring.
-3. Every `NCP_DEV_COMMIT_MS` = 250 ms at most, even when idle: `ncp_dev_poll`, then `ncp_recv` until it returns something other than `NCP_OK` or `NCP_GAP`, then `ncp_send` queued frames, then `ncp_commit`.
-4. `ncp_dev_poll` returns `NCP_NEW_PEER` when a valid host header carries an epoch the device has not adopted. The device then adopts that host's view of both rings: it rebases its H2D `tail` on the host's `head` and its D2H `head` on the host's `tail`, so anything it had queued for an earlier host is dropped. Sequence numbers restart at 1 in both directions. The device sends `HELLO` and treats any exchange in progress as ended.
-5. On exit: `ncp_dev_teardown`, then keep the block allocated for at least `NCP_TEARDOWN_GRACE_MS` = 1000 ms before `hb_os_free`, so that a host write already checked against the old magic lands in memory that is still the mailbox.
+3. On **every UI frame**, and at least every `NCP_DEV_COMMIT_MS` = 50 ms: `ncp_dev_poll`, then `ncp_recv` until it returns something other than `NCP_OK`, then `ncp_send` queued frames, then `ncp_commit`. Each commit moves the heartbeat, and the host writes only while it sees the heartbeat move (section 9.2).
+4. `ncp_dev_poll` returns `NCP_NEW_PEER` when a valid host header carries an epoch the device has not adopted. The device then adopts that host's view of both rings: it rebases its H2D `tail` on the host's `head` and its D2H `head` on the host's `tail`, so anything it had queued for an earlier host is dropped. Sequence numbers restart at 1 in both directions and the frame seed changes to the new epoch. The device sends `HELLO` and treats any exchange in progress as ended. The epoch it leaves is retired: the device remembers the last `NCP_RETIRED_EPOCHS` = 4 and never adopts them again. A host header carrying a retired epoch (an old daemon writing once more) makes `ncp_dev_poll` return `NCP_E_DETACHED` and changes nothing.
+5. On exit the frame loop stops (section 2), so nothing time-based can run. The app calls `ncp_dev_teardown` from its `prepare_unload` hook, which may run long after exit, even after a later instance of the app has re-initialised the same block. Teardown is therefore instance-scoped and idempotent: it clears the magic and zeroes page 0 only if page 0 still carries this session's nonce, and otherwise touches nothing. The block is not freed (section 2).
 
 ### 9.2 Host
 
 1. **Attach.** Read page 0 and call `ncp_host_attach(&s, image, nonce, epoch, caps)` with a non-zero epoch that differs from the epoch in the device header (a random 32-bit value is fine). The library zeroes the host area of the image, sets the H2D `head` to the device's current H2D `tail` and its own D2H `tail` to the device's current D2H `head`, and writes the host header. The host then writes all seven host sectors, page 7 last.
 2. **Poll.** Read page 0 into the image and call `ncp_host_poll`.
-   - `NCP_E_PENDING`: the device has not adopted the epoch yet. The host keeps committing and writing its header sector, but no frames can be sent or received.
+   - `NCP_E_PENDING`: the device has not adopted the epoch yet. The host keeps committing and writing its header sector, but no frames can be sent or received. A device that is polling adopts within a frame or two; if it has not acknowledged within `NCP_ATTACH_TIMEOUT_MS` = 2000 ms, the host stops writing, goes back to discovery, and retries attach no more than once per `NCP_ATTACH_TIMEOUT_MS`.
    - `NCP_NEW_PEER`: first acknowledgement. Sequence numbers start at 1; send `HELLO`.
-   - `NCP_OK`: normal cycle: `ncp_recv` until it stops returning `NCP_OK` or `NCP_GAP`, `ncp_send`, `ncp_commit`, write.
+   - `NCP_OK`: normal cycle: `ncp_recv` until it stops returning `NCP_OK`, `ncp_send`, `ncp_commit`, then `HostWriter.flush()`.
    - `NCP_E_TORN`: write nothing this cycle.
    - `NCP_E_MAGIC`, `NCP_E_NONCE`, `NCP_E_VERSION`, `NCP_E_DETACHED`, `NCP_E_CORRUPT`: stop writing to this address (section 9.3).
-3. **Write guard.** The host MUST NOT write a sector unless the page 0 read immediately before that write passes `ncp_host_write_ok(page0, nonce)`: device magic present and nonce equal. The read used for `ncp_host_poll` counts for the first sector of a cycle; each further sector needs a fresh read. The guard checks only the magic and the nonce, which never change while a session is live, so a torn read of the rest of the header does not block a write. The time from a guard read to the end of its write MUST stay below `NCP_TEARDOWN_GRACE_MS`.
-4. **Hung device.** The host MUST NOT write while the device heartbeat has stayed unchanged for more than `NCP_PEER_TIMEOUT_MS` = 5000 ms. A frozen heartbeat with an intact magic can mean the app died without tearing down, and its block may already be reused. Writing resumes when the heartbeat moves again.
+3. **Write guard.** Every sector write MUST be immediately preceded by its own page 0 read, and that read MUST pass both checks:
+   - `ncp_host_write_ok(page0, nonce, &heartbeat)` returns `NCP_OK`: device magic present, version 1, 8 pages, and this session's nonce. These fields never change while a session is live, so a torn read of the rest of the header does not block a write. Any other result means the session is gone: stop writing for good and go back to discovery.
+   - **Liveness.** The host has seen the device heartbeat change within the last `NCP_WRITE_LIVE_MS` = 200 ms. A change counts only when it is seen between two page 0 reads at most 200 ms apart, and it is dated at the earlier of the two. When the last change is older (for example after an idle period), the host reads page 0 again, every few milliseconds, until it sees a change; it gives up after 400 ms and writes nothing.
+
+   Magic and nonce alone are not enough: when the app exits, its frame loop stops at once, while its magic and nonce stay valid for an unbounded time (`docs/link.md`). The heartbeat is the only sign that the app is still running. The device commits on every frame, about every 8.4 ms, with a longest gap of 36 ms measured under full link load (`docs/link.md`), and the rule above requires at least every 50 ms. So 200 ms is at least 4 commit intervals: a live app essentially never fails the check, and a write can land at most about 200 ms after the app's last frame, into the block the app still owns (section 2).
+
+   `HostWriter.flush()` in the Python binding does all of this for every sector and raises `WriteRefused` otherwise. The daemon MUST write host sectors only through it.
+4. **Hung or gone device.** A heartbeat that does not move stops all writes through step 3. Writes resume by themselves when the heartbeat moves again with the same magic and nonce.
 5. **Detach.** A host that shuts down cleanly MAY write one last header with magic 0; the device then reports detached.
 
 ### 9.3 Ending and recovering a session
 
 | Event | Seen by | What happens |
 | --- | --- | --- |
-| App exits | host: `NCP_E_MAGIC` | The host stops writing and goes back to discovery (trace ring). |
-| App relaunched, same address | host: `NCP_E_NONCE` (or `NCP_E_MAGIC` while the app initialises) | Same as above; attach to the new nonce. |
-| Daemon restarts | device: `NCP_NEW_PEER` | The new host attaches with a new epoch; the device rebases, restarts sequence numbers and sends `HELLO`. The old host, if still running, gets `NCP_E_DETACHED`. |
+| App exits | host: frozen heartbeat at once; `NCP_E_MAGIC` only when `prepare_unload` runs, possibly much later | The write guard refuses as soon as the heartbeat stops (section 9.2). The host goes back to discovery (trace ring) when the magic or nonce changes, and shows the device as gone after `NCP_PEER_TIMEOUT_MS`. |
+| App relaunched, same block | host: `NCP_E_NONCE` (or `NCP_E_MAGIC` while the app initialises) | The host goes back to discovery and attaches to the new nonce. A late teardown of the old instance does not disturb the new session (section 9.1). |
+| Daemon restarts | device: `NCP_NEW_PEER` | The new host attaches with a new epoch; the device rebases, restarts sequence numbers, switches the frame seed and sends `HELLO`. The old host, if still running, gets `NCP_E_DETACHED`; if it writes once more, the device ignores it (retired epoch). |
 | Host header missing or for another nonce | device: `NCP_E_DETACHED` | The device keeps its page valid and keeps committing; the UI shows the daemon as offline. |
 | `NCP_E_CORRUPT` on the host | host | Re-attach with a new epoch. |
-| `NCP_E_CORRUPT` on the device | device | `ncp_dev_teardown`, then `ncp_dev_init` with a new nonce and republish `NCMB`. |
+| `NCP_E_CORRUPT` on the device | device | `ncp_dev_teardown`, then `ncp_dev_init` on the same block with a new nonce and republish `NCMB`. |
+| Host stuck in `NCP_E_PENDING` | host | After `NCP_ATTACH_TIMEOUT_MS`, stop writing and rediscover (section 9.2). |
 
 ## 10. Sequence numbers
 
 - Each direction has its own counter. Within a session (one adopted host epoch), the first frame each side sends has `seq` 1 and every later frame increments it by 1. The counter wraps modulo 2^32: after `0xFFFFFFFF` comes 0, and 0 is a valid sequence number after a wrap.
 - `ncp_send` assigns `seq`; a send that fails (`NCP_E_FULL` or any error) does not use up a number.
-- The receiver keeps `expected`, the next sequence number it wants. For each frame it computes `d = (seq - expected) mod 2^32`:
-  - `d == 0`: in order. Deliver; `expected = seq + 1`.
-  - `1 <= d < 2^31`: **gap**, `d` frames are missing. Deliver the frame and set `expected = seq + 1`. `ncp_recv` returns `NCP_GAP` and records the size in `last_gap`. The receiver SHOULD log it and MAY send `ERROR` with `NCP_ERR_PROTOCOL`. If the gap falls inside a reply, the device marks the reply as incomplete.
-  - `d >= 2^31`: **duplicate** or older frame. Drop it without delivering it. `ncp_recv` does this silently and counts it in `rx_dups`.
-- The rings deliver every frame exactly once and in order, so gaps and duplicates only appear if a writer misbehaves (for example a host that rewinds after a failed write). The rules exist so that such a fault cannot replay or reorder text.
+- The receiver keeps `expected`, the next sequence number it wants, and classifies the frame at its read position with `ncp_seq_check`, using `d = (seq - expected) mod 2^32`:
+  - `d == 0`: in order. Deliver it and set `expected = seq + 1`.
+  - `1 <= d < 2^31`: a **gap** (`d` frames would be missing).
+  - `d >= 2^31`: a **duplicate** or an older frame.
+- The rings deliver every frame exactly once and in order, so within a session the frame at the read position always carries exactly `expected`. A gap or a duplicate there can only be a stale read (a valid frame of the previous lap under a new header) or a writer that is broken. Neither is delivered and neither is consumed: `ncp_recv` treats both as a torn read (section 8), returns `NCP_E_TORN`, counts it in `rx_torn`, and after `NCP_TORN_RETRIES` polls returns `NCP_E_CORRUPT`. Skipping or delivering such a frame would lose the real frame or replay an old one, so the receiver never does.
 
 ## 11. HELLO: version and capabilities
 
@@ -225,7 +243,7 @@ An exchange is one prompt and its reply. The device numbers exchanges with a non
 
 | Value | Name | Sent when | `ref` |
 | --- | --- | --- | --- |
-| 1 | `NCP_ERR_PROTOCOL` | A frame was rejected (`NCP_E_TYPE`, `NCP_E_DIR`, `NCP_E_FLAGS`, `NCP_E_UTF8`, `NCP_E_PROTO`), or a sequence gap | `seq` of the offending frame |
+| 1 | `NCP_ERR_PROTOCOL` | A frame was rejected (`NCP_E_TYPE`, `NCP_E_DIR`, `NCP_E_FLAGS`, `NCP_E_UTF8`, `NCP_E_PROTO`) | `seq` of the offending frame |
 | 2 | `NCP_ERR_VERSION` | `HELLO` with another version | `seq` of the `HELLO` |
 | 3 | `NCP_ERR_UNSUPPORTED` | A frame needing a capability that was not advertised | `seq` of the frame |
 | 4 | `NCP_ERR_BACKEND` | Claude or the backend failed | xid |
@@ -247,10 +265,11 @@ An exchange is one prompt and its reply. The device numbers exchanges with a non
 
 ## 15. Liveness
 
-- **Heartbeats.** Each commit increments the committing side's `heartbeat`. The device commits at least every `NCP_DEV_COMMIT_MS` = 250 ms; the host commits and writes its header sector at least every `NCP_HOST_COMMIT_MS` = 1000 ms, even when idle. `ncp_session_info` reports the last validated `peer_heartbeat`; the caller times it, since the library has no clock.
-- **Peer timeout.** A heartbeat that has not changed for `NCP_PEER_TIMEOUT_MS` = 5000 ms means the peer is gone or hung. The host then stops writing (section 9.2, step 4). The device shows the daemon as offline and keeps any open exchange open; when the host returns with a new epoch, the device ends it locally (section 9.1, step 4).
+- **Heartbeats.** Each commit increments the committing side's `heartbeat`. The device commits on every UI frame and at least every `NCP_DEV_COMMIT_MS` = 50 ms; the host commits and writes its header sector at least every `NCP_HOST_COMMIT_MS` = 1000 ms, even when idle. `ncp_session_info` reports the last validated `peer_heartbeat`, and `ncp_host_write_ok` returns the device heartbeat it read; the caller times them, since the library has no clock.
+- **Write window.** The host writes only while it has seen the device heartbeat move within `NCP_WRITE_LIVE_MS` = 200 ms (section 9.2, step 3). This is a safety rule, not a user-interface one.
+- **Peer timeout (user interface only).** A heartbeat that has not changed for `NCP_PEER_TIMEOUT_MS` = 5000 ms means the peer is gone or hung, and the UI says so: the daemon reports the iPod as disconnected, and the app shows the daemon as offline. The app keeps any open exchange open; when the host returns with a new epoch, the app ends it locally (section 9.1, step 4). `NCP_PEER_TIMEOUT_MS` is never a write window.
 - **PING.** Either side MAY send `PING` with any token in `ref`. The receiver answers promptly with `PING` + `NCP_F_REPLY`, the same `ref`, and the same payload. The host SHOULD send a `PING` every `NCP_PING_INTERVAL_MS` = 10000 ms when idle, and uses the reply to measure the full frame round trip, which heartbeats alone do not prove.
-- **Slow links.** Nothing in the protocol depends on the round-trip time except throughput. All timeouts are at least 10 times a 500 ms round trip. If P1-02 measures a slower link, raise the timing constants together; streaming gets choppier, but nothing breaks.
+- **Slow links.** Nothing in the protocol depends on the round-trip time except throughput and the write window. `docs/link.md` measured 0.2 ms per sector read and 0.75 ms per guarded write, so the guard read before each write costs little. If a slower link is ever used, the time from a guard read to the end of its write must stay well below `NCP_WRITE_LIVE_MS`; raise that constant only together with a matching argument in section 9.2.
 
 ## 16. Library API
 
@@ -263,20 +282,20 @@ An exchange is one prompt and its reply. The device numbers exchanges with a non
 | `ncp_dev_teardown` | device | Clear the magic, then zero page 0 |
 | `ncp_host_attach` | host | Validate page 0 and write a fresh host area for a new epoch |
 | `ncp_host_poll` | host | Validate a fresh page 0 read |
-| `ncp_host_write_ok` | host | Write guard: magic and nonce on a fresh page 0 read |
+| `ncp_host_write_ok` | host | Write guard part 1: magic, version and nonce on a fresh page 0 read; returns the heartbeat read |
 | `ncp_mailbox_check` | host | Full validation of a page 0 read (discovery) |
 | `ncp_send` | both | Queue a frame in the outbound ring |
 | `ncp_recv` | both | Take the next valid frame from the inbound ring |
 | `ncp_commit` | both | Publish the own header |
 | `ncp_session_info` | both | Read counters and state (`ncp_info`) |
-| `ncp_frame_encode`, `ncp_frame_decode`, `ncp_frame_check_dir` | any | Frame codec and direction rules |
+| `ncp_frame_seed`, `ncp_frame_encode`, `ncp_frame_decode`, `ncp_frame_check_dir` | any | Session seed, frame codec and direction rules |
 | `ncp_seq_check`, `ncp_ring_used`, `ncp_ring_free` | any | Sequence and ring arithmetic |
 | `ncp_crc32`, `ncp_utf8_valid`, `ncp_utf8_cut` | any | Checksums and text |
-| `ncp_session_size`, `ncp_info_size` | any | Struct sizes for bindings |
+| `ncp_session_size`, `ncp_info_size`, `ncp_frame_size` | any | Struct sizes for bindings |
 
 Device-role calls write only page 0; host-role calls write only pages 1 to 7 of the image. The unit tests check both properties on every call.
 
-The Python binding (`host/nanoclaude/ncproto.py`) wraps these as `Session.device()`, `Session.host()`, `dev_poll()`, `host_poll()`, `teardown()`, `send()`, `recv()`, `recv_all()`, `commit()`, `info()`, plus `encode()`, `decode()`, `crc32()`, `utf8_valid()`, `utf8_cut()`, `chunk_utf8()`, `seq_check()`, `check_dir()`, `mailbox_check()`, `write_ok()` and `host_writes()`.
+The Python binding (`host/nanoclaude/ncproto.py`) wraps these as `Session.device()`, `Session.host()`, `dev_poll()`, `host_poll()`, `teardown()`, `send()`, `recv()`, `recv_all()`, `commit()`, `info()`, `seed`, plus `encode()`, `decode()`, `frame_seed()`, `crc32()`, `utf8_valid()`, `utf8_cut()`, `chunk_utf8()`, `seq_check()`, `check_dir()`, `mailbox_check()`, `write_ok()`, `require_write_ok()` and `host_writes()`. It adds the write guard the library cannot hold because it has no clock: `LivenessGuard` (section 9.2, step 3) and `HostWriter`, whose `flush()` is the one call the daemon uses to write host sectors.
 
 ## 17. Worked example
 
@@ -292,43 +311,43 @@ The app starts with nonce `0x12345678` and both debug capabilities. Its device h
 
 Magic `NCMB`, version 1, 8 pages, nonce `0x12345678`, heartbeat 0, both rings empty, no epoch adopted, checksum `0xBD84E18C`.
 
-1. **Discovery and attach.** The daemon finds `NCMB 0x... 0x12345678` in the trace ring, reads page 0 and gets `NCP_OK` from `ncp_mailbox_check`. It picks epoch `0x5EED0001`, calls `ncp_host_attach` (H2D head 0, D2H tail 0, heartbeat 1), and writes pages 1 to 7, page 7 last, each after a page 0 read that passes `ncp_host_write_ok`.
-2. **Adoption.** On its next tick the app's `ncp_dev_poll` returns `NCP_NEW_PEER`. The app sends its `HELLO` (seq 1, version 1, capabilities 3, payload `ipod`) and commits: the device header now has head 24, epoch `0x5EED0001`.
+1. **Discovery and attach.** The daemon finds `NCMB 0x... 0x12345678` in the trace ring, reads page 0 and gets `NCP_OK` from `ncp_mailbox_check`. It picks epoch `0x5EED0001`, calls `ncp_host_attach` (H2D head 0, D2H tail 0, heartbeat 1), and writes pages 1 to 7, page 7 last, each after a page 0 read that passes the write guard (the heartbeat moves with every app frame).
+2. **Adoption.** On its next frame the app's `ncp_dev_poll` returns `NCP_NEW_PEER`. From here on both sides seal frames with the seed `ncp_frame_seed(0x12345678, 0x5EED0001)` = `0x00E69EAF`, the CRC-32 of the bytes `78 56 34 12 01 00 ed 5e`. The app sends its `HELLO` (seq 1, version 1, capabilities 3, payload `ipod`) and commits: the device header now has head 24, epoch `0x5EED0001`.
 
-   <!-- ncp-example: type=0x01 flags=0x00 seq=1 ref=0 arg=0x00010003 payload="ipod" -->
+   <!-- ncp-example: nonce=0x12345678 epoch=0x5EED0001 type=0x01 flags=0x00 seq=1 ref=0 arg=0x00010003 payload="ipod" -->
    ```text
-   01 00 04 00 01 00 00 00 00 00 00 00 03 00 01 00 ea 30 c4 30 69 70 6f 64
+   01 00 04 00 01 00 00 00 00 00 00 00 03 00 01 00 74 37 a4 67 69 70 6f 64
    ```
 
 3. **Host HELLO.** The daemon's `ncp_host_poll` returns `NCP_NEW_PEER`; `ncp_recv` delivers the device `HELLO` (capabilities 3, so debug frames are allowed). The daemon sends its own `HELLO` (seq 1, capabilities 0, payload `nanoclaude`), commits (D2H tail 24, H2D head 30), and writes page 1 then page 7.
 
-   <!-- ncp-example: type=0x01 flags=0x00 seq=1 ref=0 arg=0x00010000 payload="nanoclaude" -->
+   <!-- ncp-example: nonce=0x12345678 epoch=0x5EED0001 type=0x01 flags=0x00 seq=1 ref=0 arg=0x00010000 payload="nanoclaude" -->
    ```text
-   01 00 0a 00 01 00 00 00 00 00 00 00 00 00 01 00 0b 09 a8 cc 6e 61 6e 6f 63 6c 61 75 64 65
+   01 00 0a 00 01 00 00 00 00 00 00 00 00 00 01 00 1e 6d 31 0b 6e 61 6e 6f 63 6c 61 75 64 65
    ```
 
 4. **Prompt.** The user types `Hi` and taps send. The app sends `PROMPT` with seq 2 and xid 1 at D2H offset 24, and commits (head 46).
 
-   <!-- ncp-example: type=0x02 flags=0x00 seq=2 ref=1 arg=0 payload="Hi" -->
+   <!-- ncp-example: nonce=0x12345678 epoch=0x5EED0001 type=0x02 flags=0x00 seq=2 ref=1 arg=0 payload="Hi" -->
    ```text
-   02 00 02 00 02 00 00 00 01 00 00 00 00 00 00 00 cf 32 0d e7 48 69
+   02 00 02 00 02 00 00 00 01 00 00 00 00 00 00 00 82 6b 8b 38 48 69
    ```
 
 5. **Reply.** The daemon receives the prompt, passes it to the backend and streams the answer back: a `TEXT_DELTA` (seq 2, xid 1) at H2D offset 30, then `END` (seq 3, xid 1, status `NCP_END_OK`). It commits (D2H tail 46, H2D head 76) and writes page 1, then page 7.
 
-   <!-- ncp-example: type=0x03 flags=0x00 seq=2 ref=1 arg=0 payload="Hello!" -->
+   <!-- ncp-example: nonce=0x12345678 epoch=0x5EED0001 type=0x03 flags=0x00 seq=2 ref=1 arg=0 payload="Hello!" -->
    ```text
-   03 00 06 00 02 00 00 00 01 00 00 00 00 00 00 00 75 66 41 a1 48 65 6c 6c 6f 21
+   03 00 06 00 02 00 00 00 01 00 00 00 00 00 00 00 22 03 e7 d0 48 65 6c 6c 6f 21
    ```
 
-   <!-- ncp-example: type=0x04 flags=0x00 seq=3 ref=1 arg=0 payload="" -->
+   <!-- ncp-example: nonce=0x12345678 epoch=0x5EED0001 type=0x04 flags=0x00 seq=3 ref=1 arg=0 payload="" -->
    ```text
-   04 00 00 00 03 00 00 00 01 00 00 00 00 00 00 00 bc d5 be 83
+   04 00 00 00 03 00 00 00 01 00 00 00 00 00 00 00 f3 78 6c 56
    ```
 
 6. **Display.** The app's next `ncp_dev_poll` sees H2D head 76; `ncp_recv` returns the `TEXT_DELTA` (shown at once) and the `END` (exchange closed). Its next commit publishes H2D tail 76, which frees that ring space for the host.
 
-If the daemon is killed after step 4 and restarted, it attaches with a new epoch; the app's poll returns `NCP_NEW_PEER`, the open exchange is ended locally, and both sides start again at `HELLO` with seq 1.
+If the daemon is killed after step 4 and restarted, it attaches with a new epoch; the app's poll returns `NCP_NEW_PEER`, the open exchange is ended locally, the seed changes, and both sides start again at `HELLO` with seq 1. Frames of the old epoch still in the rings no longer pass the checksum.
 
 `host/tests/test_ncproto_binding.py` re-encodes every frame in this section and compares it with the bytes shown, and replays the whole exchange through the library.
 
@@ -407,21 +426,22 @@ Every numeric constant in `ncproto.h`. `lib/ncproto/tests/check_doc.py` (run by 
 | `NCP_SEQ_OK` | 0 | `ncp_seq_check`: in order |
 | `NCP_SEQ_DUP` | 1 | `ncp_seq_check`: duplicate or older |
 | `NCP_SEQ_GAP` | 2 | `ncp_seq_check`: frames missing |
-| `NCP_DEV_COMMIT_MS` | 250 | Longest interval between device commits |
+| `NCP_DEV_COMMIT_MS` | 50 | Longest interval between device commits (the device commits every UI frame) |
+| `NCP_WRITE_LIVE_MS` | 200 | Host writes only if it saw the device heartbeat move this recently |
 | `NCP_HOST_COMMIT_MS` | 1000 | Longest interval between host commits |
-| `NCP_PEER_TIMEOUT_MS` | 5000 | Heartbeat silence that means the peer is gone |
+| `NCP_ATTACH_TIMEOUT_MS` | 2000 | Host gives up on an unacknowledged epoch |
+| `NCP_PEER_TIMEOUT_MS` | 5000 | Heartbeat silence shown as "peer gone" in the UI; never a write window |
 | `NCP_PING_INTERVAL_MS` | 10000 | Idle `PING` interval (host) |
-| `NCP_TEARDOWN_GRACE_MS` | 1000 | Delay between teardown and freeing the block |
-| `NCP_TORN_RETRIES` | 3 | Torn polls at one position before `NCP_E_CORRUPT` |
+| `NCP_TORN_RETRIES` | 32 | Polls a frame position may stay invalid before `NCP_E_CORRUPT` |
+| `NCP_RETIRED_EPOCHS` | 4 | Abandoned host epochs the device refuses to re-adopt |
 | `NCP_PROMPT_MAX` | 4096 | Maximum prompt bytes |
 | `NCP_OK` | 0 | Return code: success |
 | `NCP_NEW_PEER` | 1 | Return code: a new session started (send `HELLO`) |
-| `NCP_GAP` | 2 | Return code: frame delivered after a sequence gap |
 | `NCP_E_ARG` | -1 | Return code: bad argument or call order |
 | `NCP_E_MAGIC` | -2 | Return code: device magic missing or cleared |
 | `NCP_E_VERSION` | -3 | Return code: version or page count mismatch |
 | `NCP_E_NONCE` | -4 | Return code: nonce mismatch |
-| `NCP_E_TORN` | -5 | Return code: checksum mismatch, retry next poll |
+| `NCP_E_TORN` | -5 | Return code: checksum, session or sequence mismatch; retry next poll |
 | `NCP_E_FULL` | -6 | Return code: ring full, nothing written |
 | `NCP_E_EMPTY` | -7 | Return code: no frame waiting |
 | `NCP_E_TOO_BIG` | -8 | Return code: payload over 256 bytes |
