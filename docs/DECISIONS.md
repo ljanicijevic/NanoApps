@@ -15,6 +15,9 @@ How to add an entry: append one line to the right section in the form `- YYYY-MM
 - 2026-12-08: On macOS the SCSI transport is `tools/macos/ipod_sg_raw` (IOKit, built on first use); `sg_raw` and sudo are not needed.
 - 2026-12-08: `sdk/hb_record.c` is a screen recorder, not audio capture. The "no capture API" statement holds.
 - 2026-12-08: Baseline size: `apps/notes` builds to 287,440 bytes, which leaves about 112 KB under the 400 KB budget for an app cloned from it.
+- 2026-12-08: `hb_os_alloc` returns blocks above `0x0A000000` (the NCLink block was at `0x0a5d2600`); SDRAM runs to `0x0C000000`, as `sdk/hb_heap.c` says. The `0x0A000000` limit in `sdk/hb_heap.h` is stale (#2).
+- 2026-12-08: `./start install` needs `silverutil` (Rust) to build `tools/hb_silverdb.bin`, and this host has no Rust. For #2 the 724-byte screen DB was copied, read-only, from the screen section that all 48 installed apps on the device embed (all identical), and a local uncommitted stub stood in for `silverutil`.
+- 2026-12-08: `./start run` uploads a fixed-VA harness to `0x09280000` (.bss at `0x09200000`), which is live OS heap under the heap-loaded resident, so it breaks the no-stray-writes rail. #2 uses a Home Screen app (`apps/nclink`) for both device states and no `./start run` harness.
 
 ## Decisions
 
@@ -25,3 +28,7 @@ How to add an entry: append one line to the right section in the form `- YYYY-MM
 - 2026-12-08: Until P1-08 lands the full tooling, the device lock is `tools/devlock.py` (an `fcntl.flock` wrapper on `/tmp/nanoapps-device.lock`), introduced by P1-02.
 - 2026-12-08: Tests use stdlib `unittest` and `make`; no new Python dependencies for the host daemon beyond an optional `anthropic` import in the API-key backend.
 - 2026-12-08: `./start build` runs its dependency installer whenever `cargo` is missing from PATH, even for apps that need no Rust. `nanoclaude-ci.yml` installs no Rust and relies on the `cargo` preinstalled on GitHub's `ubuntu-24.04` image; on a host without `cargo`, `./start build` tries to install Rust and still builds the app if that fails (#1).
+- 2026-12-08: The link bench talks to the iPod through `harnesses/nclink/nclink_sg`, a persistent helper derived from `ipod_sg_raw` that keeps one SCSI user client open and can write while ejected (`ipod_sg_raw auto` is read-only). It has no execute command and no unguarded write: every write names page 0, magic and nonce, and the helper re-reads page 0 before writing (#2).
+- 2026-12-08: The host write guard checks magic, nonce, version and a moving heartbeat (refuse if it has not changed for 200 ms; frames come every 8 to 9 ms). The heartbeat stops at the first exit-begin, before any cleanup runs (#2).
+- 2026-12-08: The mailbox block is allocated by the app, kept for the whole boot and reused on relaunch, never `HB_APP_AUX_BLOCK`: entering Connected mode fires the exit handler twice, and the second one frees the aux block before `prepare_unload` runs (seen on the device, #2).
+- 2026-12-08: Recommended daemon polling: page 0 every 20 ms while a reply streams, every 250 ms when idle; discovery through the trace ring once, cached, redone on a guard refusal (#2, `docs/link.md`).
