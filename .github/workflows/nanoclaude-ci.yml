@@ -1,0 +1,79 @@
+name: nanoclaude-ci
+
+# Fast PR check for the NanoClaude fork. Builds app images and runs host-side
+# tests only: no Rust, no firmware, no IPSWs, no releases.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nanoclaude-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nanoclaude-ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi build-essential
+          python -m venv .venv
+          .venv/bin/python -m pip install Pillow==13.0.0 pyelftools==0.33
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          # ./start build checks for cargo even for apps that need no Rust;
+          # the runner image ships one, and no Rust toolchain is installed here.
+          command -v cargo
+      - name: Build apps/notes
+        run: ./start build notes < /dev/null
+      - name: Build apps/claude
+        run: |
+          if [ -d apps/claude ]; then
+            ./start build claude < /dev/null
+          else
+            echo "apps/claude/ does not exist yet; skipping."
+          fi
+      - name: Image sizes
+        run: |
+          set -euo pipefail
+          limit=400000
+          printf '| Image | Size |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          for app in notes claude; do
+            dir="apps/$app"
+            [ -d "$dir" ] || continue
+            img="$dir/build/$app.hbapp"
+            [ -f "$img" ] || img="$dir/build/$app.bin"
+            if [ ! -f "$img" ]; then
+              echo "::error::$dir produced no image"
+              exit 1
+            fi
+            size=$(stat -c %s "$img")
+            echo "$img $size bytes"
+            echo "| \`$img\` | $size bytes |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$app" = claude ] && [ "$size" -gt "$limit" ]; then
+              echo "::error::$img is $size bytes, over the $limit byte budget"
+              exit 1
+            fi
+          done
+      - name: ncproto tests
+        if: hashFiles('lib/ncproto/Makefile') != ''
+        run: make -C lib/ncproto test
+      - name: Host tests
+        run: |
+          if [ -d host/tests ]; then
+            python3 -m unittest discover -s host/tests -t host
+          else
+            echo "host/tests/ does not exist yet; skipping."
+          fi
