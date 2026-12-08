@@ -47,6 +47,9 @@ jobs:
           else
             echo "apps/claude/ does not exist yet; skipping."
           fi
+      - name: apps/claude build variants (NC_SELFTEST=1 and default, size-checked)
+        if: hashFiles('apps/claude/tests/build_variants.sh') != ''
+        run: apps/claude/tests/build_variants.sh
       - name: Image sizes
         run: |
           set -euo pipefail
@@ -72,6 +75,9 @@ jobs:
       - name: ncproto tests
         if: hashFiles('lib/ncproto/Makefile') != ''
         run: make -C lib/ncproto test
+      - name: apps/claude tests
+        if: hashFiles('apps/claude/tests/Makefile') != ''
+        run: make -C apps/claude/tests test
       - name: Link bench guard tests
         run: python3 -m unittest tools/test_nclink_bench.py tools/test_devlock.py tools/test_nclink_sg.py
       - name: Host tests
