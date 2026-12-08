@@ -38,6 +38,8 @@ jobs:
           command -v cargo
       - name: Build apps/notes
         run: ./start build notes < /dev/null
+      - name: Build apps/nclink
+        run: ./start build nclink < /dev/null
       - name: Build apps/claude
         run: |
           if [ -d apps/claude ]; then
@@ -76,6 +78,8 @@ jobs:
       - name: apps/claude tests
         if: hashFiles('apps/claude/tests/Makefile') != ''
         run: make -C apps/claude/tests test
+      - name: Link bench guard tests
+        run: python3 -m unittest tools/test_nclink_bench.py tools/test_devlock.py tools/test_nclink_sg.py
       - name: Host tests
         run: |
           if [ -d host/tests ]; then
