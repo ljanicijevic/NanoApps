@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>	<string>org.nanoapps.claude</string>
+	<key>CFBundleName</key>		<string>Claude</string>
+	<key>CFBundleExecutable</key>	<string>claude</string>
+	<key>HBAppKind</key>			<integer>1</integer>
+	<key>HBIconGlyph</key>		<string>comment-dots</string>
+	<key>HBIconColor</key>		<string>#3b82c4</string>
+</dict>
+</plist>
