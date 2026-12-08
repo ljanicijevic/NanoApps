@@ -15,6 +15,7 @@ How to add an entry: append one line to the right section in the form `- YYYY-MM
 - 2026-12-08: On macOS the SCSI transport is `tools/macos/ipod_sg_raw` (IOKit, built on first use); `sg_raw` and sudo are not needed.
 - 2026-12-08: `sdk/hb_record.c` is a screen recorder, not audio capture. The "no capture API" statement holds.
 - 2026-12-08: Baseline size: `apps/notes` builds to 287,440 bytes, which leaves about 112 KB under the 400 KB budget for an app cloned from it.
+- 2026-12-08: LVGL surface apps get no quit callback (`sdk/hb_heap.h`); the only exit hook is `hb_shared->prepare_unload`, which the resident calls before it launches another app and when it refreshes Home after an app quits (`silver_resident.c` `hb_app_launch`, `hb_refresh_apps`). `apps/claude` shuts its transport down there (#6).
 
 ## Decisions
 
@@ -25,3 +26,7 @@ How to add an entry: append one line to the right section in the form `- YYYY-MM
 - 2026-12-08: Until P1-08 lands the full tooling, the device lock is `tools/devlock.py` (an `fcntl.flock` wrapper on `/tmp/nanoapps-device.lock`), introduced by P1-02.
 - 2026-12-08: Tests use stdlib `unittest` and `make`; no new Python dependencies for the host daemon beyond an optional `anthropic` import in the API-key backend.
 - 2026-12-08: `./start build` runs its dependency installer whenever `cargo` is missing from PATH, even for apps that need no Rust. `nanoclaude-ci.yml` installs no Rust and relies on the `cargo` preinstalled on GitHub's `ubuntu-24.04` image; on a host without `cargo`, `./start build` tries to install Rust and still builds the app if that fails (#1).
+- 2026-12-08: `apps/claude` shows the transcript in one label, with user turns marked by a `> ` prefix rather than colour: LVGL label recolour treats every `#` in the text as markup (the T9 keyboard types `#`), and one label per message would break the 60-widget budget (#6).
+- 2026-12-08: `apps/claude/transport.h` keeps the issue #6 structs unchanged and adds only `NC_POLL_PERIOD_MS` (40 ms), `NC_END_OK` (0) and the `nc_transport_echo` declaration. After `cancel()` the UI ends the reply itself and ignores later deltas, so a transport need not call `on_end` for a cancelled reply (#6).
+- 2026-12-08: `apps/claude` build options are make variables: `NC_TRANSPORT=<name>` links `transport_<name>.c` (default `echo`) and `NC_SELFTEST=1` compiles the echo self-test; both pass through `./start build`/`install` from the environment, and a stamp file forces a rebuild when they change (#6).
+- 2026-12-08: In `apps/claude` the composer sits in the T9 suggestion-strip band whenever `hb_t9` hides the strip (abc and 123 modes), which gives the transcript 184 px instead of 152 px; it moves above the strip in Pred mode (#6).

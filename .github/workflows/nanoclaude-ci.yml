@@ -70,6 +70,9 @@ jobs:
       - name: ncproto tests
         if: hashFiles('lib/ncproto/Makefile') != ''
         run: make -C lib/ncproto test
+      - name: apps/claude tests
+        if: hashFiles('apps/claude/tests/Makefile') != ''
+        run: make -C apps/claude/tests test
       - name: Host tests
         run: |
           if [ -d host/tests ]; then
