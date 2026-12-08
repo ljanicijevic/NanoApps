@@ -72,9 +72,11 @@ class HelperTransport:
     SRC = ROOT / "tools/macos/nclink_sg.c"
     BIN = ROOT / "build/nclink_sg"
 
-    def __init__(self, dev="auto"):
-        self.build()
-        self.p = subprocess.Popen([str(self.BIN), dev], stdin=subprocess.PIPE,
+    def __init__(self, dev="auto", binary=None):
+        """`binary` overrides the helper (tests use a -DNCLINK_SG_TEST build)."""
+        if binary is None:
+            self.build()
+        self.p = subprocess.Popen([str(binary or self.BIN), dev], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE)
         line = self.p.stdout.readline()
         if line.strip() != b"READY":
@@ -124,6 +126,9 @@ class HelperTransport:
                 self.p.wait(timeout=5)
             except (BrokenPipeError, subprocess.TimeoutExpired):
                 self.p.kill()
+                self.p.wait()
+        for f in (self.p.stdin, self.p.stdout):
+            f.close()
 
 
 # ----------------------------------------------------------------- mailbox ---
@@ -252,7 +257,12 @@ class Mailbox:
         if len(data) != SECTOR:
             raise ValueError("page 1 writes are whole sectors")
         self.check()
-        r = self.tr.write(self.page0, self.nonce, data)
+        try:
+            r = self.tr.write(self.page0, self.nonce, data)
+        except Exception as e:
+            # A refusal by the helper or a failed write: stop writing for good.
+            self.refused = f"write failed or refused ({e})"
+            raise
         self.writes += 1
         return r
 

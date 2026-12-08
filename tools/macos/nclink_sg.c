@@ -11,11 +11,16 @@
  *   - right before the write it reads page0 and requires word 0 == 'NCLK'
  *     (0x4B4C434E) and word 2 == version 2, both hard-coded here, and word 1
  *     == the caller's nonce, which must be non-zero.
- * So it writes only the sector after a sector that currently carries a live
- * NCLink page 0 header with that nonce. It does NOT check the heartbeat or that
- * the block was published in the trace ring; tools/nclink_bench.py (Mailbox)
- * does that before it sends the command. A malformed write command ends the
- * helper rather than letting its data bytes be read as commands. There is no
+ * So it writes only the sector after a sector that currently carries the
+ * NCLink header (magic, version 2, that nonce). It does not check liveness
+ * (the heartbeat) or publication (the trace ring): a stale header left in
+ * memory would pass here. tools/nclink_bench.py (Mailbox) checks both before
+ * it sends the command.
+ *
+ * Input hygiene: every command must be one complete newline-terminated line
+ * of at most 255 bytes; numbers are 1 to 8 hex digits with no sign or 0x;
+ * nothing may follow the arguments. A bad line ends the helper (exit 3), so
+ * the 512 data bytes of a write can never be read as commands. There is no
  * execute command and no other write command.
  *
  * Usage: nclink_sg DEV        DEV = auto (exactly one iPod nub) or /dev/diskN
@@ -25,17 +30,17 @@
  *                        -> "OK <guard_us> <write_us>\n"
  *                         | "REFUSED <why>\n" | "ERR ...\n"
  *   Q                    -> exit
- * All numbers are hex without 0x. Addresses are 512-byte aligned.
+ * Addresses are 512-byte aligned.
+ *
+ * Built with -DNCLINK_SG_TEST, the IOKit part is replaced by a simulated RAM
+ * window and a seeding command, so tools/test_nclink_sg.py can test the
+ * parser and the write guard on any host without an iPod.
  */
-#include <CoreFoundation/CoreFoundation.h>
-#include <IOKit/IOKitLib.h>
-#include <IOKit/IOCFPlugIn.h>
-#include <IOKit/scsi/SCSITaskLib.h>
-#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <ctype.h>
 
 #define SECTOR 512u
 #define RAM_LO 0x08000000u
@@ -43,10 +48,18 @@
 #define NCLK_MAGIC   0x4B4C434Eu   /* apps/nclink/nclink.c */
 #define NCLK_VERSION 2u
 
+static unsigned char *buf;      /* one sector: the SCSI data buffer */
+
+#ifndef NCLINK_SG_TEST
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/IOCFPlugIn.h>
+#include <IOKit/scsi/SCSITaskLib.h>
+#include <mach/mach_time.h>
+
 static SCSITaskDeviceInterface **dev;
 static SCSITaskInterface **task;
 static IOCFPlugInInterface **plug;
-static UInt8 *buf;
 static mach_timebase_info_data_t tb;
 
 static uint64_t now_us(void)
@@ -137,6 +150,55 @@ static int c698(UInt8 sub, uint32_t addr, int write)
     return 0;
 }
 
+static int backend_init(const char *dev_arg)
+{
+    mach_timebase_info(&tb);
+    return open_ipod(dev_arg);
+}
+
+static void backend_close(void)
+{
+    (*task)->Release(task);
+    (*dev)->ReleaseExclusiveAccess(dev);
+    (*dev)->Release(dev);
+    IODestroyPlugInInterface(plug);
+}
+
+#else  /* NCLINK_SG_TEST: simulated RAM, no IOKit */
+
+#define SIM_BASE 0x0A500000u
+#define SIM_SIZE 0x00200000u     /* 2 MiB window; the rest of SDRAM reads as 0 */
+static unsigned char *sim;
+
+static uint64_t now_us(void) { return 0; }
+
+/* Reads outside the window return zeros. Every write is logged to stderr as
+ * "WRITE <addr>"; a write outside the window aborts the test binary. */
+static int c698(unsigned char sub, uint32_t addr, int write)
+{
+    int inside = addr >= SIM_BASE && addr - SIM_BASE <= SIM_SIZE - SECTOR;
+    if (write) {
+        fprintf(stderr, "WRITE %08x\n", addr);
+        if (sub != 1 || !inside) abort();
+        memcpy(sim + (addr - SIM_BASE), buf, SECTOR);
+    } else if (inside) {
+        memcpy(buf, sim + (addr - SIM_BASE), SECTOR);
+    } else {
+        memset(buf, 0, SECTOR);
+    }
+    return 0;
+}
+
+static int backend_init(const char *dev_arg)
+{
+    (void)dev_arg;
+    sim = calloc(1, SIM_SIZE);
+    return sim ? 0 : -1;
+}
+
+static void backend_close(void) { free(sim); }
+#endif
+
 static int read_exact(void *p, size_t n)
 {
     return fread(p, 1, n, stdin) == n ? 0 : -1;
@@ -147,38 +209,74 @@ static int aligned_ram(uint32_t a)
     return (a & (SECTOR - 1u)) == 0 && a >= RAM_LO && a <= RAM_HI - 2u * SECTOR;
 }
 
+/* One argument: spaces, then 1..8 hex digits, ending at a space or newline. */
+static int hex_arg(const char **pp, uint32_t *out)
+{
+    const char *p = *pp;
+    if (*p != ' ') return -1;
+    while (*p == ' ') p++;
+    const char *start = p;
+    while (isxdigit((unsigned char)*p)) p++;
+    size_t n = (size_t)(p - start);
+    if (n < 1 || n > 8 || (*p != ' ' && *p != '\n')) return -1;
+    *out = (uint32_t)strtoul(start, NULL, 16);
+    *pp = p;
+    return 0;
+}
+
+static int line_end(const char *p)
+{
+    while (*p == ' ') p++;
+    return *p == '\n' && p[1] == '\0';
+}
+
+/* Parse "<cmd>[ <hex>]*\n" with exactly `nargs` arguments. */
+static int parse(const char *line, int nargs, uint32_t *a, uint32_t *b)
+{
+    const char *p = line + 1;
+    if (nargs >= 1 && hex_arg(&p, a)) return -1;
+    if (nargs >= 2 && hex_arg(&p, b)) return -1;
+    return line_end(p) ? 0 : -1;
+}
+
+static int bad_line(const char *why)
+{
+    printf("ERR %s; exiting\n", why);
+    fflush(stdout);
+    return 3;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) { fprintf(stderr, "usage: nclink_sg auto|/dev/diskN\n"); return 1; }
-    mach_timebase_info(&tb);
-    buf = valloc(SECTOR);
-    if (!buf || open_ipod(argv[1])) return 2;
+    buf = malloc(SECTOR);
+    if (!buf || backend_init(argv[1])) return 2;
     printf("READY\n"); fflush(stdout);
 
     char line[256];
-    UInt8 payload[SECTOR];
+    unsigned char payload[SECTOR];
     int rc = 0;
     while (fgets(line, sizeof line, stdin)) {
-        unsigned addr = 0, page0 = 0, nonce = 0;
-        if (line[0] == 'Q') break;
-        if (line[0] == 'R' && sscanf(line + 1, "%x", &addr) == 1) {
+        uint32_t addr = 0, page0 = 0, nonce = 0;
+        /* A line without its newline is too long, truncated or embeds a NUL:
+         * stop rather than guess where the next command starts. */
+        size_t len = strlen(line);
+        if (len == 0 || line[len - 1] != '\n') { rc = bad_line("incomplete command line"); break; }
+        if (line[0] == 'Q' && parse(line, 0, 0, 0) == 0) break;
+        if (line[0] == 'R') {
+            if (parse(line, 1, &addr, 0)) { rc = bad_line("malformed read"); break; }
             if (!aligned_ram(addr)) { printf("ERR range\n"); fflush(stdout); continue; }
             uint64_t t0 = now_us();
             if (c698(2, addr, 0)) { printf("ERR scsi\n"); fflush(stdout); continue; }
             printf("OK %llu\n", (unsigned long long)(now_us() - t0));
             fwrite(buf, 1, SECTOR, stdout); fflush(stdout);
         } else if (line[0] == 'W') {
-            char extra;
-            if (sscanf(line + 1, "%x %x %c", &page0, &nonce, &extra) != 2) {
-                /* Its 512 data bytes follow; never parse them as commands. */
-                printf("ERR malformed write; exiting\n"); fflush(stdout);
-                rc = 3;
-                break;
-            }
+            /* Its 512 data bytes follow; never parse them as commands. */
+            if (parse(line, 2, &page0, &nonce)) { rc = bad_line("malformed write"); break; }
             if (read_exact(payload, SECTOR)) { rc = 3; break; }
-            addr = page0 + SECTOR;
             if (!aligned_ram(page0)) { printf("REFUSED address\n"); fflush(stdout); continue; }
             if (!nonce) { printf("REFUSED nonce\n"); fflush(stdout); continue; }
+            addr = page0 + SECTOR;
             uint64_t t0 = now_us();
             if (c698(2, page0, 0)) { printf("ERR scsi\n"); fflush(stdout); continue; }
             uint32_t w[3];
@@ -192,13 +290,22 @@ int main(int argc, char **argv)
             printf("OK %llu %llu\n", (unsigned long long)(t1 - t0),
                    (unsigned long long)(now_us() - t1));
             fflush(stdout);
+#ifdef NCLINK_SG_TEST
+        } else if (line[0] == 'S') {
+            /* Test only: seed one sector of simulated RAM. */
+            if (parse(line, 1, &addr, 0) || read_exact(payload, SECTOR) ||
+                addr < SIM_BASE || addr - SIM_BASE > SIM_SIZE - SECTOR) {
+                rc = bad_line("malformed seed"); break;
+            }
+            memcpy(sim + (addr - SIM_BASE), payload, SECTOR);
+            printf("OK\n"); fflush(stdout);
+#endif
         } else {
-            printf("ERR syntax\n"); fflush(stdout);
+            rc = bad_line("unknown command");
+            break;
         }
     }
-    (*task)->Release(task);
-    (*dev)->ReleaseExclusiveAccess(dev);
-    (*dev)->Release(dev);
-    IODestroyPlugInInterface(plug);
+    backend_close();
+    free(buf);
     return rc;
 }

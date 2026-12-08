@@ -153,6 +153,29 @@ class GuardTests(unittest.TestCase):
             self.mb.write_page1(b"\0" * 4)
         self.assertEqual(self.writes(), [])
 
+    def _write_fails_once(self, exc):
+        real = self.tr.write
+        calls = []
+
+        def failing(page0, nonce, data):
+            calls.append(page0)
+            if len(calls) == 1:
+                raise exc
+            return real(page0, nonce, data)
+        self.tr.write = failing
+        with self.assertRaises(type(exc)):
+            self.mb.write_page1(nb.page1_payload(1))
+        with self.assertRaises(nb.GuardError):      # page 0 still looks fine
+            self.mb.write_page1(nb.page1_payload(2))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.writes(), [])
+
+    def test_helper_refusal_latches(self):
+        self._write_fails_once(nb.GuardError("helper refused: guard"))
+
+    def test_write_error_latches(self):
+        self._write_fails_once(nb.LinkError("write: ERR scsi"))
+
 
 class LivenessTests(unittest.TestCase):
     def test_no_write_until_heartbeat_seen_to_move(self):

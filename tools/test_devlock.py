@@ -120,6 +120,46 @@ class DevlockTests(unittest.TestCase):
         self.assertFalse(alive(child))
         self.assertTrue(lock_free(self.lock))
 
+    def test_background_leftovers_are_swept(self):
+        bg = os.path.join(self.tmp.name, "bg.pid")
+        p, child = self.start(f"sleep 30 & echo $! > {bg}; sleep 0.3; exit 0", "--grace", "1")
+        self.assertEqual(p.wait(timeout=10), 0)
+        pid = int(read_text(bg))
+        self.assertTrue(wait_for(lambda: not alive(pid)), "background process survived")
+        self.assertTrue(lock_free(self.lock))
+
+    def test_setsid_descendant_keeps_lock_until_it_exits(self):
+        # Documented edge, safe direction: it escapes the group sweep.
+        esc = os.path.join(self.tmp.name, "esc.pid")
+        code = (f"import os,time; os.setsid(); open({esc!r},'w').write(str(os.getpid())); "
+                "time.sleep(30)")
+        p, child = self.start(f"{sys.executable} -c \"{code}\" & sleep 0.5; exit 0")
+        self.assertEqual(p.wait(timeout=10), 0)
+        pid = int(read_text(esc))
+        try:
+            self.assertTrue(alive(pid))
+            self.assertFalse(lock_free(self.lock), "lock freed while a holder lives")
+        finally:
+            os.kill(pid, signal.SIGKILL)
+        self.assertTrue(wait_for(lambda: lock_free(self.lock)))
+
+    def test_lock_file_names_the_child(self):
+        p, child = self.start("exec sleep 30")
+        text = read_text(self.lock)
+        self.assertIn(f"child {child} pgid {child}", text)
+        p.terminate()
+        p.wait(timeout=10)
+
+    def test_symlinked_lock_file_is_refused(self):
+        target = os.path.join(self.tmp.name, "victim")
+        with open(target, "w") as f:
+            f.write("keep me\n")
+        os.symlink(target, self.lock)
+        q = subprocess.run([sys.executable, DEVLOCK, "--", "true"], env=self.env,
+                           stderr=subprocess.DEVNULL)
+        self.assertEqual(q.returncode, 75)
+        self.assertEqual(read_text(target), "keep me")
+
     def test_second_holder_waits(self):
         p, child = self.start("exec sleep 30")
         q = subprocess.run([sys.executable, DEVLOCK, "--wait", "0.5", "--", "true"],
