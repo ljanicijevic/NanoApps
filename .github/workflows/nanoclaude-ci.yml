@@ -45,6 +45,9 @@ jobs:
           else
             echo "apps/claude/ does not exist yet; skipping."
           fi
+      - name: apps/claude build variants (NC_SELFTEST=1 and default, size-checked)
+        if: hashFiles('apps/claude/tests/build_variants.sh') != ''
+        run: apps/claude/tests/build_variants.sh
       - name: Image sizes
         run: |
           set -euo pipefail

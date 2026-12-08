@@ -15,7 +15,7 @@ How to add an entry: append one line to the right section in the form `- YYYY-MM
 - 2026-12-08: On macOS the SCSI transport is `tools/macos/ipod_sg_raw` (IOKit, built on first use); `sg_raw` and sudo are not needed.
 - 2026-12-08: `sdk/hb_record.c` is a screen recorder, not audio capture. The "no capture API" statement holds.
 - 2026-12-08: Baseline size: `apps/notes` builds to 287,440 bytes, which leaves about 112 KB under the 400 KB budget for an app cloned from it.
-- 2026-12-08: LVGL surface apps get no quit callback (`sdk/hb_heap.h`); the only exit hook is `hb_shared->prepare_unload`, which the resident calls before it launches another app and when it refreshes Home after an app quits (`silver_resident.c` `hb_app_launch`, `hb_refresh_apps`). `apps/claude` shuts its transport down there (#6).
+- 2026-12-08: LVGL surface apps get no quit callback (`sdk/hb_heap.h`); the only exit hook is `hb_shared->prepare_unload`. The resident calls it before it launches the next app (`hb_app_launch`), and on Home return only if `hb_refresh_apps` passes its early-return guards (`s_refreshing`, `s_apps_loaded`, `/iPod_Control` readable via `hb_fs`, which fails in Connected mode; `silver_resident.c:1351-1352`). Otherwise `shutdown()` is deferred to the next launch, so after the app exits its transport (and a #7 USB mailbox) can stay live; the host must not rely on `shutdown()` having run and must keep checking magic and nonce, e.g. against a heartbeat that stops when the app stops framing (#6).
 
 ## Decisions
 

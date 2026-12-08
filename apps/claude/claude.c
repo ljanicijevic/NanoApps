@@ -22,9 +22,12 @@
  * transport.h is picked at build time (NC_TRANSPORT, default echo).
  *
  * Exit: the resident has no quit callback for LVGL apps, but it calls
- * hb_shared->prepare_unload before it unloads the app (on Home return and
- * before the next launch). claude_prepare_unload() shuts the transport down,
- * stops the poll timer and deletes the UI there.
+ * hb_shared->prepare_unload before it unloads the app: always before the next
+ * launch, and on Home return only when its app refresh runs (it skips that,
+ * for example, while /iPod_Control is unreadable). So shutdown() can come
+ * late; until then the app is not framing and its timers do not fire.
+ * claude_prepare_unload() stops the poll timer, shuts the transport down and
+ * deletes the UI.
  */
 #include "hb_sdk.h"
 #include "hb_prefs.h"
@@ -82,6 +85,8 @@ static uint8_t     s_layout;
 static bool     s_alive;          /* UI built and not yet unloaded */
 static bool     s_tp_up;          /* transport init() succeeded */
 static bool     s_streaming;      /* a reply is in progress */
+static bool     s_in_poll;        /* inside poll_cb: deltas are coalesced */
+static bool     s_dirty;          /* transcript changed, label not yet refreshed */
 static uint32_t s_shot_ticks;     /* poll ticks until a pending screenshot */
 
 static char s_status_buf[STATUS_MAX + 1];
@@ -106,7 +111,10 @@ static uint32_t copy_utf8(char *dst, uint32_t max, const char *src, uint32_t n)
 
 static void refresh_transcript(void)
 {
-    /* Same pointer, new contents: set_text_static re-measures and redraws. */
+    /* Same pointer, new contents: set_text_static re-measures and redraws.
+     * It must run before LVGL next renders whenever the buffer has changed,
+     * because the label caches line offsets into it. */
+    s_dirty = false;
     lv_label_set_text_static(s_text, nc_transcript_text(&s_tr));
     lv_obj_update_layout(s_view);
     lv_obj_scroll_to_y(s_view, LV_COORD_MAX, LV_ANIM_OFF);
@@ -219,7 +227,11 @@ static void cb_text_delta(void *ui, const char *utf8, uint32_t len)
     (void)ui;
     if (!s_alive || !s_streaming) return;     /* late delta after cancel */
     nc_transcript_append(&s_tr, utf8, len);
-    refresh_transcript();
+    /* Re-measuring up to 4 KB of wrapped text is the costly part, so deltas
+     * that arrive during one poll() are refreshed once, at the end of
+     * poll_cb, before control returns to LVGL. */
+    if (s_in_poll) s_dirty = true;
+    else refresh_transcript();
 }
 
 static void cb_end(void *ui, int status)
@@ -280,7 +292,12 @@ static void poll_cb(lv_timer_t *t)
     (void)t;
     if (!s_alive) return;
     apply_layout();               /* follows the T9 mode key (strip shown/hidden) */
-    if (s_tp_up) s_tp->poll();
+    if (s_tp_up) {
+        s_in_poll = true;
+        s_tp->poll();
+        s_in_poll = false;
+    }
+    if (s_dirty && s_alive) refresh_transcript();
     if (s_shot_ticks && --s_shot_ticks == 0) {
         bool ok = hb_screenshot_take();
         hb_trace_log("NCSHOT  ", ok ? 1u : 0u, 0);
@@ -364,7 +381,8 @@ HB_APP_ENTRY(payload_entry)
     lv_obj_set_style_bg_opa(s_status, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(s_status, lv_color_hex(hb_color_text_dim()), 0);
     lv_obj_set_style_text_font(s_status, &lv_font_montserrat_14, 0);
-    lv_label_set_long_mode(s_status, LV_LABEL_LONG_DOT);
+    /* CLIP, not DOT: LVGL does not draw dots on static text. */
+    lv_label_set_long_mode(s_status, LV_LABEL_LONG_CLIP);
     s_status_buf[0] = 0;
     lv_label_set_text_static(s_status, s_status_buf);
 

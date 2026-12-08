@@ -18,12 +18,20 @@ endif
 
 include ../../sdk/hb_app.mk
 
-# Rebuild when the options change, not only when a source does: the options
-# are recorded in a stamp that is rewritten only when they differ.
+# Rebuild when the options change, not only when a source does. The decision
+# is made here, at parse time, by comparing the options with the ones recorded
+# in a stamp by the last successful build; file timestamps play no part (macOS
+# make 3.81 compares them in whole seconds, so a stamp written in the same
+# second as the last link would look up to date). The stamp is written only
+# after the image is built, so a failed build forces a relink next time too.
 NC_CONFIG := NC_TRANSPORT=$(NC_TRANSPORT) NC_SELFTEST=$(NC_SELFTEST)
 NC_STAMP  := $(BUILD)/nc_config.stamp
-$(BUILD)/$(APP_NAME).reloc.elf: $(NC_STAMP)
-$(NC_STAMP): nc_force | $(BUILD)
-	@[ "$$(cat $@ 2>/dev/null)" = "$(NC_CONFIG)" ] || echo "$(NC_CONFIG)" > $@
+NC_PREV   := $(shell cat $(NC_STAMP) 2>/dev/null)
+ifneq ($(NC_PREV),$(NC_CONFIG))
+$(BUILD)/$(APP_NAME).reloc.elf: nc_force
+endif
+all: $(NC_STAMP)
+$(NC_STAMP): $(APP_OUT)
+	@echo "$(NC_CONFIG)" > $@
 .PHONY: nc_force
 nc_force:

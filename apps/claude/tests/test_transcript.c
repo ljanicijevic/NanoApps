@@ -34,6 +34,11 @@ static int valid_utf8(const char *s, size_t n)
         else return 0;
         if (i + k > n) return 0;
         for (size_t j = 1; j < k; j++) if ((p[i + j] & 0xC0) != 0x80) return 0;
+        /* No overlong forms, surrogates or code points above U+10FFFF. */
+        if (b == 0xE0 && p[i + 1] < 0xA0) return 0;
+        if (b == 0xED && p[i + 1] > 0x9F) return 0;
+        if (b == 0xF0 && p[i + 1] < 0x90) return 0;
+        if (b == 0xF4 && p[i + 1] > 0x8F) return 0;
         i += k;
     }
     return 1;
@@ -88,6 +93,41 @@ static void test_sanitise(void)
     CHECK(strcmp(T.text, "xyzq") == 0);
     nc_transcript_append(&T, NULL, 5);       /* tolerated */
     CHECK(strcmp(T.text, "xyzq") == 0);
+    check_invariants();
+
+    /* Overlong (E0 80..9F, F0 80..8F), surrogate (ED A0..BF) and above
+     * U+10FFFF (F4 90..BF): each whole sequence is dropped, the ASCII
+     * around it kept. */
+    static const struct { const char *in; uint32_t n; } bad[] = {
+        { "a\xE0\x80\xAF" "b", 5 },            /* overlong '/' */
+        { "a\xE0\x9F\xBF" "b", 5 },            /* overlong U+07FF */
+        { "a\xED\xA0\x80" "b", 5 },            /* surrogate U+D800 */
+        { "a\xED\xBF\xBF" "b", 5 },            /* surrogate U+DFFF */
+        { "a\xF0\x80\x80\xAF" "b", 6 },       /* overlong 4-byte */
+        { "a\xF0\x8F\xBF\xBF" "b", 6 },       /* overlong U+FFFF */
+        { "a\xF4\x90\x80\x80" "b", 6 },       /* U+110000 */
+        { "a\xF4\xBF\xBF\xBF" "b", 6 },       /* above range */
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        nc_transcript_init(&T);
+        nc_transcript_append(&T, bad[i].in, bad[i].n);
+        CHECK(strcmp(T.text, "ab") == 0);
+        check_invariants();
+        /* Same, one byte per append. */
+        nc_transcript_init(&T);
+        for (uint32_t k = 0; k < bad[i].n; k++) nc_transcript_append(&T, bad[i].in + k, 1);
+        CHECK(strcmp(T.text, "ab") == 0);
+    }
+    /* The boundary values just inside the ranges are kept. */
+    static const char good[] =
+        "\xE0\xA0\x80"          /* U+0800 */
+        "\xED\x9F\xBF"          /* U+D7FF */
+        "\xEE\x80\x80"          /* U+E000 */
+        "\xF0\x90\x80\x80"     /* U+10000 */
+        "\xF4\x8F\xBF\xBF";    /* U+10FFFF */
+    nc_transcript_init(&T);
+    nc_transcript_append_str(&T, good);
+    CHECK(strcmp(T.text, good) == 0);
     check_invariants();
 }
 

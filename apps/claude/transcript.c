@@ -10,6 +10,20 @@
 
 static int is_cont(uint8_t b) { return (b & 0xC0u) == 0x80u; }
 
+/* Range of the byte after a lead byte (Unicode Table 3-7). Rejects overlong
+ * forms (E0 80..9F, F0 80..8F), UTF-16 surrogates (ED A0..BF) and code
+ * points above U+10FFFF (F4 90..BF). */
+static int second_byte_ok(uint8_t lead, uint8_t b)
+{
+    switch (lead) {
+    case 0xE0u: return b >= 0xA0u && b <= 0xBFu;
+    case 0xEDu: return b >= 0x80u && b <= 0x9Fu;
+    case 0xF0u: return b >= 0x90u && b <= 0xBFu;
+    case 0xF4u: return b >= 0x80u && b <= 0x8Fu;
+    default:   return 1;
+    }
+}
+
 static void move_down(char *dst, const char *src, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
@@ -97,6 +111,14 @@ void nc_transcript_append(nc_transcript *t, const char *utf8, uint32_t len)
         if (sl > STAGE - 4u) { put(t, stage, sl); sl = 0; }
 
         if (t->pend_need) {
+            if (is_cont(b) && t->pend_len == 1 && !second_byte_ok(t->pend[0], b)) {
+                /* Overlong, surrogate or above U+10FFFF: drop the lead and
+                 * this byte; the rest of the sequence are stray
+                 * continuation bytes and are skipped below. */
+                t->pend_len = 0;
+                t->pend_need = 0;
+                continue;
+            }
             if (is_cont(b)) {
                 t->pend[t->pend_len++] = b;
                 if (t->pend_len == t->pend_need) {
