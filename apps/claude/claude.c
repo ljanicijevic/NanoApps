@@ -85,6 +85,7 @@ static uint8_t     s_layout;
 static bool     s_alive;          /* UI built and not yet unloaded */
 static bool     s_tp_up;          /* transport init() succeeded */
 static bool     s_streaming;      /* a reply is in progress */
+static bool     s_cancelled;      /* the last reply was cancelled by the UI */
 static bool     s_in_poll;        /* inside poll_cb: deltas are coalesced */
 static bool     s_dirty;          /* transcript changed, label not yet refreshed */
 static uint32_t s_shot_ticks;     /* poll ticks until a pending screenshot */
@@ -186,6 +187,7 @@ static void do_send(void)
     nc_transcript_append(&s_tr, s_prompt, n);
     nc_transcript_begin(&s_tr, NC_ROLE_REPLY);
 
+    s_cancelled = false;
     set_streaming(true);
     if (!s_tp->send_prompt(s_prompt, n)) {
         end_reply("[not sent");
@@ -207,6 +209,7 @@ static void on_cancel_clicked(lv_event_t *e)
     (void)e;
     if (!s_streaming) return;
     s_tp->cancel();
+    s_cancelled = true;
     end_reply("[cancelled");
 }
 
@@ -250,6 +253,10 @@ static void cb_error(void *ui, const char *reason)
 {
     (void)ui;
     if (!s_alive) return;
+    /* After a cancel, errors are dropped until the next send, like late
+     * deltas and on_end (transport.h). Any other error is shown, even with
+     * no reply open. */
+    if (!s_streaming && s_cancelled) return;
     add_note("[error: ", reason ? reason : "unknown");
     set_streaming(false);
     refresh_transcript();
@@ -261,6 +268,7 @@ static void cb_inject(void *ui, const char *utf8, uint32_t len)
     if (!s_alive || !utf8) return;
     if (s_streaming) {
         s_tp->cancel();
+        s_cancelled = true;
         end_reply("[cancelled");
     }
     copy_utf8(s_prompt, PROMPT_MAX, utf8, len);
@@ -272,6 +280,9 @@ static void cb_screenshot(void *ui)
 {
     (void)ui;
     if (!s_alive) return;
+    /* Deltas from the same poll() may still be pending: put them in the
+     * label before rendering (the label caches offsets into the buffer). */
+    if (s_dirty) refresh_transcript();
     /* Render now, then capture a few frames later so the OS compositor has
      * the current picture (see poll_cb). */
     lv_refr_now(NULL);

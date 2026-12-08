@@ -19,8 +19,10 @@
  *     or one on_error(). A delta may end in the middle of a UTF-8 character;
  *     the UI reassembles it.
  *   - cancel() asks the transport to stop the current reply. The UI treats
- *     the reply as finished at once and ignores any later delta or on_end for
- *     it, so cancel() does not have to call on_end().
+ *     the reply as finished at once and ignores every delta, on_end and
+ *     on_error from then until the next send_prompt(), so cancel() does not
+ *     have to call on_end(). An on_error() at any other time, even with no
+ *     reply open, is shown in the transcript.
  *   - on_inject() and on_screenshot() are debug hooks (DEBUG_INJECT and the
  *     screenshot frame in the protocol; the echo transport's NC_SELFTEST).
  *   - shutdown() is called once before the app exits. After it returns the
