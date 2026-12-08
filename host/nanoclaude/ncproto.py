@@ -10,23 +10,34 @@ Build the library first with ``make -C lib/ncproto shared``. Set
 
 Typical host cycle (docs/protocol.md section 9.2)::
 
-    s = Session.host(page0=read(addr, 512), nonce=nonce, epoch=epoch)
+    # Attach with a fresh random epoch (new_epoch(), section 9.2 step 1).
+    s = Session.host(page0=read(addr, 512), nonce=nonce)
     writer = HostWriter(s, read_page0=lambda: read(addr, 512),
                         write_sector=lambda off, block: write(addr + off, block))
     writer.flush()                             # every page of the host area
     while running:
         code = s.host_poll(read(addr, 512))
-        if code in FATAL_HOST_POLL: stop()     # rediscover
+        if code in FATAL_HOST_POLL:            # latched in s.fatal; writer refuses
+            rediscover()                       # new Session.host(), new HostWriter
         if code == E_TORN: continue            # write nothing this cycle
         frames, last = s.recv_all()
+        if last in FATAL_RECV:                 # E_CORRUPT: latched like the above
+            rediscover()
         ...
         s.send(Frame(T_TEXT_DELTA, b"...", ref=xid))
         s.commit()
-        writer.flush()                         # raises WriteRefused: stop writing
+        try:
+            writer.flush()
+        except WriteRefused as e:
+            if e.permanent:                    # e.code set: this session is gone
+                rediscover()
+            # else (e.code None): heartbeat not seen moving yet. Transient:
+            # keep polling; the next flush() sends what is still pending.
 
 Never write host sectors any other way: HostWriter does the fresh page 0
-read, the magic/version/nonce check, the heartbeat liveness check and the
-write ordering for every sector.
+read, the magic/version/nonce check, the epoch check, the heartbeat liveness
+check and the write ordering for every sector, and refuses for good once the
+session has failed. host_writes() is an unguarded helper, not a write path.
 """
 
 from __future__ import annotations
@@ -131,6 +142,7 @@ ATTACH_TIMEOUT_MS = 2000
 PEER_TIMEOUT_MS = 5000
 PING_INTERVAL_MS = 10000
 TORN_RETRIES = 32
+TORN_MIN_MS = 500
 RETIRED_EPOCHS = 4
 PROMPT_MAX = 4096
 
@@ -173,6 +185,11 @@ CODE_NAMES = {
 # host_poll results after which the host must stop writing to this mailbox.
 FATAL_HOST_POLL = frozenset({E_MAGIC, E_NONCE, E_VERSION, E_DETACHED, E_CORRUPT})
 
+# recv results after which the host must stop writing and re-attach. The
+# binding returns E_CORRUPT only once a frame position has stayed invalid for
+# TORN_RETRIES polls and TORN_MIN_MS (docs/protocol.md section 8).
+FATAL_RECV = frozenset({E_CORRUPT})
+
 # recv results for a frame that was consumed but rejected (answer with ERROR).
 REJECTED = frozenset({E_TYPE, E_DIR, E_FLAGS, E_UTF8, E_PROTO, E_UNSUPPORTED, E_VERSION})
 
@@ -188,14 +205,27 @@ class NcprotoError(Exception):
 
 
 class WriteRefused(Exception):
-    """The write guard refused a host write. ``code`` is E_MAGIC, E_VERSION or
-    E_NONCE when page 0 no longer shows this session (permanent: rediscover),
-    or None when the device heartbeat has not been seen moving recently."""
+    """The write guard refused a host write. Nothing was written by the
+    refused step.
+
+    - ``permanent`` True, ``code`` set: the session is over. ``code`` is
+      E_MAGIC, E_VERSION or E_NONCE (page 0 no longer shows this session),
+      E_DETACHED (the device acknowledged another host's epoch), or any code
+      the session latched from host_poll/recv (``Session.fatal``). Stop
+      writing to this address, rediscover and re-attach with a new Session.
+    - ``permanent`` False, ``code`` None: transient. The device heartbeat has
+      not been seen moving within WRITE_LIVE_MS (app busy, hung or exited).
+      Keep polling; a later flush() writes what is pending once it moves.
+    """
 
     def __init__(self, reason: str, code: int | None = None):
         self.code = code
         self.reason = reason
         super().__init__(reason)
+
+    @property
+    def permanent(self) -> bool:
+        return self.code is not None
 
 
 @dataclass
@@ -382,6 +412,20 @@ def check_dir(frame_type: int, flags: int, sender_role: int) -> int:
     return load().ncp_frame_check_dir(frame_type, flags, sender_role)
 
 
+def new_epoch(exclude=()) -> int:
+    """A host epoch for one attach (docs/protocol.md section 9.2, step 1):
+    32 bits from the operating system's cryptographic random source, never
+    0 and never in ``exclude`` (an int or an iterable, e.g. the epoch the
+    device header shows). Call it for every attach and every retry."""
+    if isinstance(exclude, int):
+        exclude = (exclude,)
+    excluded = {e & 0xFFFFFFFF for e in exclude}
+    while True:
+        epoch = int.from_bytes(os.urandom(4), "little")
+        if epoch and epoch not in excluded:
+            return epoch
+
+
 def frame_seed(nonce: int, epoch: int) -> int:
     """CRC seed binding frames to a session: crc32(le32(nonce) + le32(epoch))."""
     return load().ncp_frame_seed(nonce & 0xFFFFFFFF, epoch & 0xFFFFFFFF)
@@ -435,11 +479,14 @@ def require_write_ok(page0: bytes, nonce: int) -> int:
 
 
 def host_writes(previous: bytes | None, current: bytes) -> list[tuple[int, bytes]]:
-    """Sectors of the host area to write, as (mailbox offset, 512 bytes).
+    """Sectors of the host area that changed, as (mailbox offset, 512 bytes).
 
-    Data sectors that differ from ``previous`` come first in ascending order;
-    the header sector (page 7) always comes last. ``previous=None`` writes
-    every page.
+    Unguarded planning helper: it only diffs two images and performs no
+    check at all. It is not a write path and is not part of the recommended
+    API (docs/protocol.md section 16); write host sectors only through
+    HostWriter.flush(). Data sectors that differ from ``previous`` come first
+    in ascending order; the header sector (page 7) always comes last.
+    ``previous=None`` lists every page.
     """
     if len(current) != HOST_AREA_SIZE or (previous is not None and len(previous) != HOST_AREA_SIZE):
         raise ValueError("host area must be HOST_AREA_SIZE bytes")
@@ -505,10 +552,17 @@ class HostWriter:
     flush() writes every host sector that changed since it last wrote it,
     data sectors in ascending order and the header sector (page 7) last.
     Each write is immediately preceded by its own page 0 read, which must
-    pass the magic/version/nonce check and the heartbeat liveness check. If
+    pass the magic/version/nonce check, the epoch check (once the device has
+    acknowledged this host, a valid device header showing another epoch
+    means this host was replaced) and the heartbeat liveness check. If
     liveness is not established yet, flush() keeps reading page 0 every
     ``step_ms`` for up to ``wait_ms``. On refusal it raises WriteRefused and
     remembers what it did write, so the next flush() completes the cycle.
+
+    Once the session has failed (``session.fatal`` set by host_poll, recv
+    or the epoch check), every flush() raises a permanent WriteRefused
+    before reading or writing anything. Re-attaching means a new
+    Session.host() and a new HostWriter.
     """
 
     def __init__(self, session: "Session", read_page0, write_sector, *,
@@ -524,12 +578,25 @@ class HostWriter:
         self.sleep = sleep
         self.known: list[bytes | None] = [None] * (MAILBOX_PAGES - 1)
 
+    def _refuse_if_failed(self) -> None:
+        code = self.session.fatal
+        if code is not None:
+            raise WriteRefused(f"session failed: {CODE_NAMES.get(code, code)}", code)
+
+    def _observe(self) -> None:
+        page0 = self.read_page0()
+        self.guard.observe(page0)
+        self.session._check_replaced(page0)
+
     def _guarded_read(self) -> None:
-        self.guard.observe(self.read_page0())
+        self._refuse_if_failed()
+        self._observe()
         deadline = self.clock() + self.wait_s
-        while self.guard.refused is None and not self.guard.live() and self.clock() < deadline:
+        while (self.session.fatal is None and self.guard.refused is None
+               and not self.guard.live() and self.clock() < deadline):
             self.sleep(self.step_s)
-            self.guard.observe(self.read_page0())
+            self._observe()
+        self._refuse_if_failed()
         self.guard.check()
 
     def pending(self) -> list[tuple[int, bytes]]:
@@ -572,6 +639,16 @@ class Session:
         self._s = ctypes.create_string_buffer(lib.ncp_session_size())
         self._rx = (ctypes.c_uint8 * FRAME_MAX)()
         self._lib = lib
+        self._host = False
+        self._acked = False
+        self._torn_since: float | None = None
+        #: Host role: the code that ended this session (a FATAL_HOST_POLL
+        #: code from host_poll, E_CORRUPT from recv, or E_DETACHED from the
+        #: write guard's epoch check), or None while it is usable. Latched:
+        #: host_poll and recv return it, and HostWriter.flush() refuses.
+        self.fatal: int | None = None
+        #: Clock for the host's torn-frame time budget (TORN_MIN_MS).
+        self.clock = time.monotonic
 
     @classmethod
     def device(cls, nonce: int, caps: int = 0, buffer=None) -> "Session":
@@ -583,14 +660,23 @@ class Session:
         return s
 
     @classmethod
-    def host(cls, page0: bytes, nonce: int, epoch: int, caps: int = 0) -> "Session":
+    def host(cls, page0: bytes, nonce: int, epoch: int | None = None, caps: int = 0, *,
+             clock=None) -> "Session":
         """Attach to a device page just read from the iPod, then write the
-        whole host area with HostWriter.flush()."""
+        whole host area with HostWriter.flush(). ``epoch`` None (the
+        default) picks a fresh one with new_epoch(); pass one only in tests.
+        ``clock`` (default time.monotonic) times the torn-frame budget."""
         s = cls()
         s.load_page0(page0)
+        if epoch is None:
+            dev_epoch = int.from_bytes(bytes(page0[HDR_EPOCH:HDR_EPOCH + 4]), "little")
+            epoch = new_epoch(exclude=dev_epoch)
         r = s._lib.ncp_host_attach(s._s, s._mbp, nonce, epoch, caps)
         if r != OK:
             raise NcprotoError(r, "host_attach")
+        s._host = True
+        if clock is not None:
+            s.clock = clock
         return s
 
     # -- image access
@@ -638,10 +724,29 @@ class Session:
 
     def host_poll(self, page0: bytes | None = None) -> int:
         """Host: validate a fresh page 0 read. Stop writing on anything in
-        FATAL_HOST_POLL; write nothing this cycle on E_TORN."""
+        FATAL_HOST_POLL; write nothing this cycle on E_TORN. A fatal code is
+        latched in ``fatal`` and returned by every later call."""
         if page0 is not None:
             self.load_page0(page0)
-        return self._lib.ncp_host_poll(self._s)
+        if self.fatal is not None:
+            return self.fatal
+        r = self._lib.ncp_host_poll(self._s)
+        if r in FATAL_HOST_POLL:
+            self.fatal = r
+        elif r in (OK, NEW_PEER):
+            self._acked = True
+        return r
+
+    def _check_replaced(self, page0: bytes) -> None:
+        """Write guard, epoch part: after the device acknowledged our epoch,
+        a valid device header with another epoch means we were replaced."""
+        if not self._host or not self._acked or self.fatal is not None:
+            return
+        i = self.info()
+        if mailbox_check(page0, i.nonce) != OK:
+            return                              # torn or gone: the guard decides
+        if int.from_bytes(bytes(page0[HDR_EPOCH:HDR_EPOCH + 4]), "little") != i.epoch:
+            self.fatal = E_DETACHED
 
     # -- both roles
     def send(self, frame: Frame) -> int:
@@ -658,9 +763,29 @@ class Session:
     def recv(self) -> tuple[int, Frame | None]:
         """Take the next frame. Returns (code, frame): OK with a frame;
         E_EMPTY / E_TORN / E_PENDING / E_DETACHED / E_CORRUPT with None; a
-        REJECTED code with the rejected frame (answer with ERROR)."""
+        REJECTED code with the rejected frame (answer with ERROR).
+
+        Host role: E_CORRUPT (FATAL_RECV) comes only once the frame position
+        has failed for more than TORN_RETRIES polls *and* for TORN_MIN_MS
+        since it first failed, so a host polling in a tight loop cannot use
+        up the budget inside a slow device echo; before that it is E_TORN.
+        E_CORRUPT is then latched in ``fatal`` like a fatal host_poll code."""
+        if self.fatal is not None:
+            return self.fatal, None
         cf = _CFrame()
         r = self._lib.ncp_recv(self._s, self._rx, FRAME_MAX, ctypes.byref(cf))
+        if self._host:
+            if r in (E_TORN, E_CORRUPT):
+                now = self.clock()
+                if self._torn_since is None:
+                    self._torn_since = now
+                if r == E_CORRUPT:
+                    if (now - self._torn_since) * 1000.0 < TORN_MIN_MS:
+                        r = E_TORN
+                    else:
+                        self.fatal = E_CORRUPT
+            else:
+                self._torn_since = None
         if r == OK or r in REJECTED:
             return r, _from_c(cf)
         return r, None

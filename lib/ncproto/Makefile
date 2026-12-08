@@ -50,6 +50,7 @@ unit: $(BUILD)/test_ncproto
 
 doc-check:
 	$(PYTHON) $(HERE)/tests/check_doc.py $(HDR) $(REPO)/docs/protocol.md
+	$(PYTHON) $(HERE)/tests/test_check_doc.py
 
 shared: $(SHLIB)
 

@@ -15,6 +15,7 @@
 #define ST_HELLO_TX  0x04u   /* own HELLO sent */
 #define ST_HELLO_RX  0x08u   /* peer HELLO received */
 #define ST_TORN_POLL 0x10u   /* a torn frame was already counted since the last poll */
+#define ST_REPLACED  0x20u   /* host: the device acknowledged our epoch, then moved on */
 
 /* ---- Little-endian helpers ----------------------------------------------- */
 
@@ -509,13 +510,29 @@ int ncp_dev_poll(ncp_session *s)
     if (epoch_retired(s, v.epoch))
         return NCP_E_DETACHED;         /* a replaced host wrote once more: ignore it */
 
+    if (!(s->state & ST_ATTACHED) && v.epoch == s->epoch) {
+        /* The host we already hold is back after a spell in which its header
+         * did not read as this session (magic 0, another nonce, ...). Resume
+         * the session exactly as it was: nothing was sent or consumed while
+         * detached. Re-adopting it would retire our own live epoch and
+         * restart the sequence numbers under the same seed, the one way a
+         * stale frame of this session could pass the exact-seq rule. */
+        if (!peer_moves_ok(s, v.head, v.tail))
+            return NCP_E_CORRUPT;
+        s->peer_head = v.head;
+        s->peer_tail = v.tail;
+        s->peer_heartbeat = v.heartbeat;
+        s->state |= ST_ATTACHED;
+        return NCP_OK;
+    }
     if (!(s->state & ST_ATTACHED) || v.epoch != s->epoch) {
         /* New host session: adopt its view of both rings. Anything we had
          * queued for an earlier host is dropped, and that host's epoch is
          * never adopted again. */
-        if (s->epoch != 0) {
+        if (s->epoch != 0) {               /* never v.epoch: see the resume case above */
             s->retired[s->retired_next] = s->epoch;
-            s->retired_next = (s->retired_next + 1) & (NCP_RETIRED_EPOCHS - 1);
+            if (++s->retired_next >= NCP_RETIRED_EPOCHS)
+                s->retired_next = 0;
         }
         s->epoch = v.epoch;
         s->rx_tail = v.head;
@@ -601,9 +618,14 @@ int ncp_host_poll(ncp_session *s)
         return NCP_E_NONCE;
     if (v.head >= NCP_D2H_RING_SIZE || v.tail >= NCP_H2D_RING_SIZE)
         return NCP_E_CORRUPT;
+    if (s->state & ST_REPLACED)
+        return NCP_E_DETACHED;         /* final: never back to PENDING */
     if (v.epoch != s->epoch) {
         if (s->state & ST_ATTACHED) {
+            /* The device adopted another host's epoch. That is final: this
+             * epoch is retired on the device and will never be acked again. */
             s->state &= ~ST_ATTACHED;
+            s->state |= ST_REPLACED;
             return NCP_E_DETACHED;
         }
         return NCP_E_PENDING;
@@ -631,7 +653,9 @@ int ncp_host_poll(ncp_session *s)
 
 static int not_attached(const ncp_session *s)
 {
-    return s->role == NCP_ROLE_HOST ? NCP_E_PENDING : NCP_E_DETACHED;
+    if (s->role == NCP_ROLE_HOST && !(s->state & ST_REPLACED))
+        return NCP_E_PENDING;
+    return NCP_E_DETACHED;
 }
 
 int ncp_send(ncp_session *s, ncp_frame *f)

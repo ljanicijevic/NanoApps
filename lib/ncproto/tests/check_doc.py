@@ -6,6 +6,9 @@ with the same value, and nothing that is not in the header.
   (optionally parenthesised, optionally with a u/U suffix, optionally
   followed by a /* */ or // comment). Anything else (an expression, an
   alias, a stray token) fails the check, so no constant can hide from it.
+- `#define` is the only way the header may declare a constant: outside
+  comments and preprocessor lines, any `enum`, any `const` declaration of
+  an `NCP_` name and any `NCP_name =` fails the check (issue #18).
 - The constants table in section 18 must list exactly those names, with
   the same values.
 - Every place in the prose that states a value as "`NCP_NAME` = value"
@@ -54,6 +57,39 @@ def header_constants(path, errors):
     return out
 
 
+def strip_comments_keep_lines(text):
+    """Remove /* */ and // comments, keeping newlines so line numbers hold."""
+    text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+NON_DEFINE = [
+    (re.compile(r"\benum\b"), "an enum (constants must be #define)"),
+    (re.compile(r"\bconst\b[^;{}()]*?\b(NCP_\w+)"), "a const declaration of {} (constants must be #define)"),
+    (re.compile(r"\b(NCP_\w+)\s*=(?!=)"), "an assignment to {} outside #define"),
+]
+
+
+def header_non_defines(path, errors):
+    """Fail on constants the #define parser would not see."""
+    with open(path, encoding="utf-8") as f:
+        text = strip_comments_keep_lines(f.read())
+    # Blank out preprocessor lines (with their continuations); they are the
+    # #define parser's business.
+    lines = text.split("\n")
+    in_pp = False
+    for i, line in enumerate(lines):
+        if in_pp or line.lstrip().startswith("#"):
+            in_pp = line.rstrip().endswith("\\")
+            lines[i] = ""
+    text = "\n".join(lines)
+    for pattern, what in NON_DEFINE:
+        for m in pattern.finditer(text):
+            lineno = text.count("\n", 0, m.start()) + 1
+            name = m.group(1) if m.groups() else ""
+            errors.append(f"{path}:{lineno}: {what.format(name)}")
+
+
 def doc_constants(path, errors):
     out = {}
     with open(path, encoding="utf-8") as f:
@@ -81,6 +117,7 @@ def main(argv):
         return 2
     errors = []
     hdr = header_constants(argv[1], errors)
+    header_non_defines(argv[1], errors)
     doc, prose = doc_constants(argv[2], errors)
     for name in sorted(set(hdr) - set(doc)):
         errors.append(f"{name} = {hdr[name]} is in ncproto.h but not in the doc table")

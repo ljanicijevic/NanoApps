@@ -62,7 +62,7 @@ class Link:
         self.attach(epoch)
 
     def attach(self, epoch):
-        self.host = n.Session.host(self.dev.page0, NONCE, epoch)
+        self.host = n.Session.host(self.dev.page0, NONCE, epoch, clock=self.clock)
         self.writer = n.HostWriter(self.host, self.read_page0, self.write_sector,
                                    clock=self.clock, sleep=self.clock.sleep)
         self.h2d_write()
@@ -387,7 +387,13 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(n.mailbox_check(link.dev.page0, NONCE), n.E_MAGIC)
 
         relaunched = n.Session.device(NONCE + 1)
-        self.assertEqual(link.host.host_poll(relaunched.page0), n.E_NONCE)
+        # The session latched its first fatal code (issue #18) ...
+        self.assertEqual(link.host.fatal, n.E_MAGIC)
+        self.assertEqual(link.host.host_poll(relaunched.page0), n.E_MAGIC)
+        # ... and a session that had not failed yet sees the new nonce.
+        other = Link()
+        other.handshake()
+        self.assertEqual(other.host.host_poll(relaunched.page0), n.E_NONCE)
         self.assertEqual(n.write_ok(relaunched.page0, NONCE)[0], n.E_NONCE)
 
     def test_daemon_restart_reattaches(self):
@@ -579,6 +585,235 @@ class SessionBindingTest(unittest.TestCase):
         self.assertEqual(link.host.host_poll(new), n.OK)
         code, f = link.host.recv()
         self.assertEqual((code, f.ref, f.payload), (n.OK, 99, b"new!new!"))
+
+
+def damaged(page0, offset):
+    """A page 0 read in which one ring byte is still stale (frame CRC fails)."""
+    mem = bytearray(page0)
+    mem[offset] ^= 0x01
+    return bytes(mem)
+
+
+class HardeningTest(unittest.TestCase):
+    """Issue #18: review round 2 minors on the binding and the library."""
+
+    def replace_host(self, link, epoch):
+        """A second daemon B attaches; the device adopts it. Returns (B, B's writer)."""
+        b = n.Session.host(link.dev.page0, NONCE, epoch, clock=link.clock)
+        wb = n.HostWriter(b, link.read_page0, link.write_sector,
+                          clock=link.clock, sleep=link.clock.sleep)
+        wb.flush()
+        self.assertEqual(link.dev.dev_poll(), n.NEW_PEER)
+        link.dev.send(n.Frame(n.T_HELLO, b"ipod"))
+        link.dev.commit()
+        return b, wb
+
+    # -- Old daemon still writing (finding 1)
+    def test_old_host_after_detached_makes_no_writes(self):
+        link = Link(epoch=0xA0A0)
+        link.handshake()
+        a, wa = link.host, link.writer
+        for _ in range(6):                          # A has a long reply queued
+            a.send(n.Frame(n.T_TEXT_DELTA, b"a" * 250, ref=1))
+        a.commit()
+        self.replace_host(link, 0xB0B0)
+        self.assertEqual(a.host_poll(link.dev.page0), n.E_DETACHED)
+        self.assertEqual(a.fatal, n.E_DETACHED)
+        link.write_log.clear()
+        with self.assertRaises(n.WriteRefused) as cm:
+            wa.flush()                              # Round 2: wrote 5 sectors
+        self.assertEqual(cm.exception.code, n.E_DETACHED)
+        self.assertTrue(cm.exception.permanent)
+        self.assertEqual(link.write_log, [])
+        # It stays that way: later polls, receives and sends agree.
+        self.assertEqual(a.host_poll(link.dev.page0), n.E_DETACHED)
+        self.assertEqual(a.recv(), (n.E_DETACHED, None))
+        with self.assertRaises(n.NcprotoError) as cm2:
+            a.send(n.Frame(n.T_TEXT_DELTA, b"late", ref=1))
+        self.assertEqual(cm2.exception.code, n.E_DETACHED)
+        a.commit()
+        with self.assertRaises(n.WriteRefused):
+            wa.flush()
+        self.assertEqual(link.write_log, [])
+
+    def test_replaced_host_refused_before_it_polls(self):
+        """The guard read itself shows another acknowledged epoch."""
+        link = Link(epoch=0xA0A0)
+        link.handshake()
+        a, wa = link.host, link.writer
+        b, wb = self.replace_host(link, 0xB0B0)
+        a.send(n.Frame(n.T_TEXT_DELTA, b"stale", ref=1))
+        a.commit()
+        link.write_log.clear()
+        with self.assertRaises(n.WriteRefused) as cm:
+            wa.flush()
+        self.assertEqual((cm.exception.code, cm.exception.permanent), (n.E_DETACHED, True))
+        self.assertEqual(link.write_log, [])
+        self.assertEqual(a.fatal, n.E_DETACHED)
+        # B is unharmed.
+        self.assertEqual(b.host_poll(link.dev.page0), n.NEW_PEER)
+        frames, last = b.recv_all()
+        self.assertEqual([f.type for f in frames], [n.T_HELLO])
+        b.send(n.Frame(n.T_HELLO, b"B"))
+        b.send(n.Frame(n.T_TEXT_DELTA, b"for B", ref=1))
+        b.commit()
+        wb.flush()
+        self.assertEqual(link.dev.dev_poll(), n.OK)
+        frames, last = link.dev.recv_all()
+        self.assertEqual([f.payload for f in frames], [b"B", b"for B"])
+        self.assertEqual(last, n.E_EMPTY)
+
+    def test_every_fatal_poll_latches(self):
+        for code in sorted(n.FATAL_HOST_POLL):
+            with self.subTest(code=n.CODE_NAMES[code]):
+                link = Link()
+                link.handshake()
+                link.host._lib = _FixedPoll(link.host._lib, code)
+                self.assertEqual(link.host.host_poll(link.dev.page0), code)
+                link.host._lib = link.host._lib.inner
+                self.assertEqual(link.host.fatal, code)
+                self.assertEqual(link.host.host_poll(link.dev.page0), code)
+                link.host.commit()
+                link.write_log.clear()
+                with self.assertRaises(n.WriteRefused) as cm:
+                    link.writer.flush()
+                self.assertEqual((cm.exception.code, cm.exception.permanent), (code, True))
+                self.assertEqual(link.write_log, [])
+        link = Link()                               # non-fatal codes do not latch
+        link.handshake()
+        self.assertEqual(link.host.host_poll(damaged(link.dev.page0, n.HDR_HEARTBEAT)), n.E_TORN)
+        self.assertIsNone(link.host.fatal)
+
+    def test_reattach_after_fatal(self):
+        link = Link(epoch=0xA0A0)
+        link.handshake()
+        self.replace_host(link, 0xB0B0)
+        self.assertEqual(link.host.host_poll(link.dev.page0), n.E_DETACHED)
+        link.attach(0xC0C0)                         # new Session, new HostWriter
+        self.assertIsNone(link.host.fatal)
+        self.assertEqual(link.dev.dev_poll(), n.NEW_PEER)
+
+    # -- WriteRefused: transient or permanent (finding 5a)
+    def test_write_refused_kinds(self):
+        link = Link()
+        link.handshake()
+        link.alive = False
+        link.clock.t += 1.0
+        link.host.commit()
+        with self.assertRaises(n.WriteRefused) as cm:
+            link.writer.flush()
+        self.assertIsNone(cm.exception.code)
+        self.assertFalse(cm.exception.permanent)
+        link.alive = True
+        link.writer.flush()                         # transient: it passes by itself
+        link.dev.teardown()
+        link.host.commit()
+        with self.assertRaises(n.WriteRefused) as cm:
+            link.writer.flush()
+        self.assertEqual(cm.exception.code, n.E_MAGIC)
+        self.assertTrue(cm.exception.permanent)
+        doc = n.__doc__
+        self.assertIn("e.permanent", doc)
+        self.assertIn("FATAL_RECV", doc)
+
+    # -- Epoch uniqueness (finding 3)
+    def test_new_epoch(self):
+        epochs = [n.new_epoch() for _ in range(64)]
+        self.assertEqual(len(set(epochs)), 64)      # not constant, not a counter collision
+        self.assertNotIn(0, epochs)
+        self.assertTrue(all(0 < e <= 0xFFFFFFFF for e in epochs))
+        draws = iter([b"\0\0\0\0", (7).to_bytes(4, "little"), (9).to_bytes(4, "little")])
+        orig = n.os.urandom
+        n.os.urandom = lambda k: next(draws)
+        try:
+            self.assertEqual(n.new_epoch(exclude=7), 9)   # skips 0 and the excluded epoch
+        finally:
+            n.os.urandom = orig
+
+    def test_host_picks_a_random_epoch(self):
+        dev = n.Session.device(NONCE)
+        a = n.Session.host(dev.page0, NONCE)
+        b = n.Session.host(dev.page0, NONCE)
+        self.assertNotEqual(a.info().epoch, 0)
+        self.assertNotEqual(a.info().epoch, b.info().epoch)
+
+    # -- Torn-retry budget (finding 4)
+    def torn_link(self):
+        link = Link()
+        link.handshake()
+        link.dev.send(n.Frame(n.T_PROMPT, b"slow cache line", ref=1))
+        link.dev.commit()
+        start = n.D2H_RING_OFF + int.from_bytes(
+            link.host.host_area[n.HOST_HDR_OFF - n.HOST_AREA_OFF + n.HDR_TAIL:][:4], "little")
+        return link, damaged(link.dev.page0, start + n.FRAME_HDR_SIZE)
+
+    def test_tight_polling_does_not_exhaust_torn_budget(self):
+        link, stale = self.torn_link()
+        for _ in range(3 * n.TORN_RETRIES):         # a daemon polling in a tight loop
+            link.clock.t += 0.0002
+            self.assertEqual(link.host.host_poll(stale), n.OK)
+            self.assertEqual(link.host.recv(), (n.E_TORN, None))   # Round 2: E_CORRUPT at poll 33
+        self.assertIsNone(link.host.fatal)
+        link.clock.t += 0.025                       # the line lands 25 ms later
+        self.assertEqual(link.host.host_poll(link.dev.page0), n.OK)
+        code, f = link.host.recv()
+        self.assertEqual((code, f.payload), (n.OK, b"slow cache line"))
+
+    def test_persistent_torn_is_corrupt_after_polls_and_time(self):
+        link, stale = self.torn_link()
+        t0 = link.clock.t
+        codes = []
+        while True:
+            link.clock.t += 0.002
+            self.assertEqual(link.host.host_poll(stale), n.OK)
+            code, _ = link.host.recv()
+            codes.append(code)
+            if code != n.E_TORN:
+                break
+        self.assertEqual(code, n.E_CORRUPT)
+        self.assertIn(n.E_CORRUPT, n.FATAL_RECV)
+        self.assertGreater(len(codes), n.TORN_RETRIES)
+        self.assertGreaterEqual(link.clock.t - t0, n.TORN_MIN_MS / 1000)
+        # recv and host_poll now agree, and nothing more is written.
+        self.assertEqual(link.host.fatal, n.E_CORRUPT)
+        self.assertEqual(link.host.host_poll(link.dev.page0), n.E_CORRUPT)
+        self.assertEqual(link.host.recv(), (n.E_CORRUPT, None))
+        link.host.commit()
+        with self.assertRaises(n.WriteRefused) as cm:
+            link.writer.flush()
+        self.assertEqual((cm.exception.code, cm.exception.permanent), (n.E_CORRUPT, True))
+
+    def test_torn_budget_counts_polls_too(self):
+        link, stale = self.torn_link()
+        link.clock.t += 5.0                         # time alone is not enough
+        for _ in range(n.TORN_RETRIES):
+            link.host.host_poll(stale)
+            self.assertEqual(link.host.recv(), (n.E_TORN, None))
+            link.clock.t += 1.0
+        link.host.host_poll(stale)
+        self.assertEqual(link.host.recv(), (n.E_CORRUPT, None))
+
+    # -- host_writes is not part of the recommended surface (finding 5c)
+    def test_host_writes_documented_as_unguarded(self):
+        self.assertIn("unguarded", n.host_writes.__doc__.lower())
+        text = DOC.read_text()
+        section16 = text[text.index("## 16. Library API"):text.index("## 17.")]
+        self.assertNotIn("host_writes", section16)
+        self.assertIn("new_epoch()", section16)
+
+
+class _FixedPoll:
+    """Wraps the loaded library so ncp_host_poll returns one code once."""
+
+    def __init__(self, inner, code):
+        self.inner = inner
+        self.code = code
+
+    def ncp_host_poll(self, s):
+        return self.code
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
 
 
 if __name__ == "__main__":
