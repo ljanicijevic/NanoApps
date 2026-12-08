@@ -12,8 +12,11 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 DEVLOCK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "devlock.py")
+sys.path.insert(0, os.path.dirname(DEVLOCK))
+import devlock  # noqa: E402
 
 
 def lock_free(path):
@@ -167,6 +170,121 @@ class DevlockTests(unittest.TestCase):
         self.assertEqual(q.returncode, 75)
         p.terminate()
         p.wait(timeout=10)
+
+    def test_hardlinked_lock_file_is_refused(self):
+        # A planted hardlink must not be truncated or written through.
+        target = os.path.join(self.tmp.name, "victim")
+        with open(target, "w") as f:
+            f.write("keep me\n")
+        os.link(target, self.lock)
+        q = subprocess.run([sys.executable, DEVLOCK, "--", "true"], env=self.env,
+                           capture_output=True, text=True)
+        self.assertEqual(q.returncode, 75)
+        self.assertIn("links", q.stderr)
+        self.assertEqual(read_text(target), "keep me")
+
+    def test_lock_file_of_another_user_is_refused(self):
+        with open(self.lock, "w") as f:
+            f.write("theirs\n")
+        with mock.patch.object(devlock.os, "getuid", return_value=os.getuid() + 1):
+            with self.assertRaises(OSError) as cm:
+                devlock.acquire(self.lock, wait=0)
+        self.assertIn("owned by uid", str(cm.exception))
+        self.assertEqual(read_text(self.lock), "theirs")
+
+
+class ZombieGroupTests(unittest.TestCase):
+    """killpg on a group whose members are all zombies raises PermissionError
+    on macOS. devlock must treat that as "nothing left", not crash."""
+
+    def zombie(self):
+        p = subprocess.Popen(["sh", "-c", "exit 0"], start_new_session=True)
+        # Unreaped: the group now holds only a zombie.
+        self.assertTrue(wait_for(lambda: subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(p.pid)], capture_output=True,
+            text=True).stdout.strip().startswith("Z")))
+        return p
+
+    def test_sweep_and_stop_of_a_real_zombie_group(self):
+        p = self.zombie()
+        devlock.sweep(p.pid, 0.2)      # must not raise (EPERM on macOS)
+        devlock.stop(p, 0.2)           # must not raise, and reaps the child
+        self.assertIsNotNone(p.returncode)
+
+    def test_sweep_returns_on_permission_error(self):
+        with mock.patch.object(devlock.os, "killpg", side_effect=PermissionError(1, "EPERM")):
+            t0 = time.monotonic()
+            devlock.sweep(12345, 5.0)
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_stop_falls_back_to_the_child_on_permission_error(self):
+        p = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        try:
+            with mock.patch.object(devlock.os, "killpg",
+                                   side_effect=PermissionError(1, "EPERM")):
+                devlock.stop(p, 1.0)
+            self.assertIsNotNone(p.returncode)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def test_run_exits_with_status_when_killpg_is_refused(self):
+        # The whole run path, as main() uses it: no traceback, the child's status.
+        with tempfile.TemporaryDirectory() as td:
+            f = devlock.acquire(os.path.join(td, "l"))
+            try:
+                with mock.patch.object(devlock.os, "killpg",
+                                       side_effect=PermissionError(1, "EPERM")):
+                    rc = devlock.run(["sh", "-c", "exit 3"], f, grace=0.2)
+            finally:
+                f.close()
+        self.assertEqual(rc, 3)
+
+
+class SignalWindowTests(unittest.TestCase):
+    def test_signal_right_after_popen_still_stops_the_child(self):
+        # Deliver SIGTERM after the child exists but before run() has stored
+        # it (inside Popen's return path). The child must still be stopped.
+        real = subprocess.Popen
+        started = []
+
+        def popen(*a, **kw):
+            p = real(*a, **kw)
+            started.append(p.pid)
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.05)           # let the handler run inside this window
+            return p
+        with tempfile.TemporaryDirectory() as td:
+            f = devlock.acquire(os.path.join(td, "l"))
+            try:
+                with mock.patch.object(devlock.subprocess, "Popen", side_effect=popen):
+                    rc = devlock.run(["sleep", "30"], f, grace=1.0)
+            finally:
+                f.close()
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        self.assertEqual(len(started), 1)
+        self.assertFalse(alive(started[0]), "child left running after the signal")
+
+    def test_signal_before_popen_starts_nothing(self):
+        def popen(*a, **kw):
+            raise AssertionError("Popen must not run once a signal is pending")
+        with tempfile.TemporaryDirectory() as td:
+            f = devlock.acquire(os.path.join(td, "l"))
+            real_signal = signal.signal
+
+            def install(sig, handler):
+                old = real_signal(sig, handler)
+                if sig == signal.SIGTERM and callable(handler):
+                    handler(sig, None)         # as if SIGTERM landed right here
+                return old
+            try:
+                with mock.patch.object(devlock.signal, "signal", side_effect=install), \
+                        mock.patch.object(devlock.subprocess, "Popen", side_effect=popen):
+                    rc = devlock.run(["sleep", "30"], f)
+            finally:
+                f.close()
+        self.assertEqual(rc, 128 + signal.SIGTERM)
 
 
 if __name__ == "__main__":

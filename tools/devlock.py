@@ -20,6 +20,9 @@ How long the lock is held:
 - The lock file records the wrapper's pid, CMD's pid and its process group,
   so a stuck lock can be traced (also `lsof /tmp/nanoapps-device.lock`).
 
+Signals are recorded by the handler and acted on by the wait loop, so a
+signal that lands while the child is being started still stops it.
+
 Known edges, all but the last in the safe direction (lock held too long):
 - A descendant that leaves CMD's process group (setsid, or its own group)
   escapes the sweep and keeps the lock until it exits; a waiter without
@@ -29,8 +32,9 @@ Known edges, all but the last in the safe direction (lock held too long):
 - A CMD that closes the inherited descriptor and outlives a SIGKILLed wrapper
   would run without the lock. ./start and tools/nclink_bench.py do not close it.
 
-The lock file is opened with O_NOFOLLOW (a planted symlink is refused) and
-must be a regular file. --wait bounds how long to wait for the lock (default:
+The lock file is opened with O_NOFOLLOW (a planted symlink is refused), and
+must be a regular file with exactly one link, owned by the current user (a
+planted hardlink to someone else's file is refused before anything is written). --wait bounds how long to wait for the lock (default:
 wait forever); exit 75 if it is not obtained. A --timeout expiry exits 124, as
 timeout(1) does. A signal exits 128 + the signal number.
 """
@@ -52,11 +56,20 @@ def lock_path():
 
 def acquire(path, wait=None):
     """Open and flock `path`. Returns the open file (keep it alive) or None on
-    a --wait timeout. Raises OSError for a symlink or a non-regular file."""
+    a --wait timeout. Raises OSError for a symlink, a non-regular file, a file
+    with more than one link, or a file owned by another user."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    st = os.fstat(fd)
+    why = None
+    if not stat.S_ISREG(st.st_mode):
+        why = "is not a regular file"
+    elif st.st_nlink != 1:
+        why = f"has {st.st_nlink} links (a hardlink to another file?)"
+    elif st.st_uid != os.getuid():
+        why = f"is owned by uid {st.st_uid}, not {os.getuid()}"
+    if why:
         os.close(fd)
-        raise OSError(f"{path} is not a regular file")
+        raise OSError(f"{path} {why}")
     f = os.fdopen(fd, "r+")
     deadline = None if wait is None else time.monotonic() + wait
     while True:
@@ -81,16 +94,6 @@ def note(f, text):
     f.flush()
 
 
-class _Signalled(Exception):
-    def __init__(self, signum):
-        super().__init__(signum)
-        self.signum = signum
-
-
-def _raise_signalled(signum, frame):
-    raise _Signalled(signum)
-
-
 def _group_alive(pgid):
     try:
         os.killpg(pgid, 0)
@@ -103,13 +106,17 @@ def _group_alive(pgid):
 
 def sweep(pgid, grace):
     """SIGTERM what is left of process group `pgid`, wait up to `grace` s,
-    then SIGKILL. Members are not our children, so poll for them."""
+    then SIGKILL. Members are not our children, so poll for them.
+
+    On macOS, killpg on a group whose members are all zombies fails with
+    EPERM. Nothing in such a group can be signalled or holds the lock any
+    longer, so that ends the sweep."""
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
         if not _group_alive(pgid):
             return
         try:
             os.killpg(pgid, sig)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             return
         end = time.monotonic() + wait
         while time.monotonic() < end and _group_alive(pgid):
@@ -118,12 +125,21 @@ def sweep(pgid, grace):
 
 def stop(proc, grace):
     """SIGTERM the child's process group, wait up to `grace` s, then SIGKILL.
-    Returns only after the child has exited."""
+    Returns only after the child has exited.
+
+    If killpg fails with EPERM (macOS, when every member of the group is a
+    zombie, the unreaped child included), signal the child itself; the wait
+    below then reaps it."""
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, None)):
         try:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            try:
+                proc.send_signal(sig)
+            except (ProcessLookupError, PermissionError):
+                pass
         try:
             proc.wait(timeout=wait)
             return
@@ -132,36 +148,48 @@ def stop(proc, grace):
 
 
 def run(cmd, lock_file, timeout=None, grace=5.0):
+    """Run `cmd` holding `lock_file`; return its status, 124 on --timeout, or
+    128 + the signal number on SIGTERM, SIGHUP or SIGINT.
+
+    The signal handlers only record the signal; this loop acts on it. So no
+    exception can surface inside Popen after the child exists and before
+    `proc` is assigned, which would leave the child running unstopped. A
+    signal that arrives before Popen returns is acted on as soon as it does:
+    the child is stopped at once."""
     handled = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-    old = {s: signal.signal(s, _raise_signalled) for s in handled}
+    pending = []
+    old = {s: signal.signal(s, lambda signum, frame: pending.append(signum))
+           for s in handled}
     proc = None
     try:
-        try:
-            proc = subprocess.Popen(cmd, start_new_session=True,
-                                    pass_fds=(lock_file.fileno(),))
-            note(lock_file, f"devlock {os.getpid()} child {proc.pid} pgid {proc.pid} "
-                            f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {' '.join(cmd)[:200]}")
+        if pending:
+            return 128 + pending[0]
+        proc = subprocess.Popen(cmd, start_new_session=True,
+                                pass_fds=(lock_file.fileno(),))
+        note(lock_file, f"devlock {os.getpid()} child {proc.pid} pgid {proc.pid} "
+                        f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {' '.join(cmd)[:200]}")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if pending:
+                print(f"devlock: signal {pending[0]}; stopping the command", file=sys.stderr)
+                stop(proc, grace)
+                return 128 + pending[0]
+            step = 0.1
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    print(f"devlock: command exceeded {timeout} s; stopping it", file=sys.stderr)
+                    stop(proc, grace)
+                    return 124
+                step = min(step, left)
             try:
-                return proc.wait(timeout=timeout)
+                return proc.wait(timeout=step)
             except subprocess.TimeoutExpired:
-                print(f"devlock: command exceeded {timeout} s; stopping it", file=sys.stderr)
-                stop(proc, grace)
-                return 124
-        except _Signalled as e:
-            # Further signals must not interrupt the shutdown below.
-            for s in handled:
-                signal.signal(s, signal.SIG_IGN)
-            if proc is not None:
-                print(f"devlock: signal {e.signum}; stopping the command", file=sys.stderr)
-                stop(proc, grace)
-            return 128 + e.signum
-        finally:
-            if proc is not None:
-                # The child (group leader, pgid == pid) has exited; clear the rest.
-                for s in handled:
-                    signal.signal(s, signal.SIG_IGN)
-                sweep(proc.pid, grace)
+                continue
     finally:
+        if proc is not None:
+            # The child (group leader, pgid == pid) has exited; clear the rest.
+            sweep(proc.pid, grace)
         for s, h in old.items():
             signal.signal(s, h)
 

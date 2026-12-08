@@ -79,7 +79,7 @@ What it took: `ipod_sg_raw` refuses writes when it selects the device with `auto
 
 - Loading media takes the iPod off the app's screen. This was observed with `./start remount` and `./start trace`. The trace shows `XEXIT` twice, and the heartbeat stops.
 - Reads still work in Connected mode: 0.206 ms median, 0.306 ms p95, 0.489 ms max (n = 200; run 2: 0.186 / 0.360 / 2.031 ms).
-- No writes were made in Connected mode, because no device code owned a live block. The guard refused, as designed: "magic 0x00000000" in run 1, where the block had (by inference, see below) already been freed and reused, and "heartbeat stuck" in run 2.
+- No writes were made in Connected mode, because no device code owned a live block. The guard refused, as designed: "magic 0x00000000" in run 1, where the block had (by inference, see below) already been freed and reused, and "heartbeat not yet seen to move" in run 2.
 - So Connected mode is not a state the chat app can run in. The mailbox is for the ejected state only.
 
 ## Free heap with an LVGL app open
@@ -91,7 +91,7 @@ Values read by the app itself (`hb_os_heap_largest`, `hb_os_heap_free`) and publ
 | App entry, before its own allocation (`NCLKUP` trace) | 2,097,152 B | 5,795,944 B (run 1), 5,791,876 B (run 2) |
 | App open, LVGL screen up, mailbox allocated | **2,097,152 B** | **5,150,596 B** (run 1), 5,146,080 B (run 2) |
 
-The largest block read exactly 2 MiB in every sample. It also reads 2 MiB in the resident's own launch log, while the boot report records 8 MiB at boot. Inference, not checked: the OS keeps a 2 MiB contiguous region, or the query saturates there. No allocation larger than 1.5 KB was tried. Until a larger allocation is tested, the chat app should assume 2 MiB is the most it can get in one block.
+The largest block read exactly 2 MiB in every sample. The resident's launch log (`HEAPMAX`, the same `hb_os_heap_largest()` call, `sdk/hb_reloc_file.c:74`) also read 2 MiB at these launches, but it read 4 MiB (`HEAPMAX 0x00400000`) at an earlier launch in the same boot, and the boot report records 8 MiB at boot. So the query does not saturate at 2 MiB; the 2 MiB figure reflects how fragmented the heap was when it was measured. No allocation larger than 1.5 KB was tried. Until a larger allocation is tested, the chat app should assume 2 MiB is the most it can get in one block.
 
 ## Launch without a tap
 

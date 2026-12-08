@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: nanoclaude-ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs only; every push to main runs to completion.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   nanoclaude-ci:
@@ -78,8 +79,8 @@ jobs:
       - name: apps/claude tests
         if: hashFiles('apps/claude/tests/Makefile') != ''
         run: make -C apps/claude/tests test
-      - name: Link bench guard tests
-        run: python3 -m unittest tools/test_nclink_bench.py tools/test_devlock.py tools/test_nclink_sg.py
+      - name: Link bench, device lock and HIL tooling tests
+        run: python3 -m unittest tools/test_hil.py tools/test_devlock.py tools/test_nclink_bench.py tools/test_nclink_sg.py
       - name: Host tests
         run: |
           if [ -d host/tests ]; then
