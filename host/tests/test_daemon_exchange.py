@@ -196,8 +196,13 @@ class ExchangeTest(RigTestCase):
 
 
 class LatencyTest(RigTestCase):
-    def test_exchange_with_100ms_per_call(self):
-        rig = self.rig(backend=ScriptedBackend(["slow link reply " * 300]), latency=0.100)
+    def test_exchange_with_80ms_per_call(self):
+        """A slow link still completes an exchange: with 80 ms per transport
+        call, two consecutive page 0 reads span at most 160 ms from the
+        earlier read's issue to the later read's completion, inside the
+        200 ms window. (With the liveness rule dated at the earlier read's
+        issue, about 100 ms per call is the limit.)"""
+        rig = self.rig(backend=ScriptedBackend(["slow link reply " * 300]), latency=0.080)
         rig.handshake()
         self.assertEqual(rig.exchange("hi", max_s=600), (1, n.END_OK))
         self.assertEqual(rig.app.transcripts[1], "slow link reply " * 300)

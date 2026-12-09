@@ -611,8 +611,11 @@ class ReplacedTest(RigTestCase):
                 if marker == "code":
                     err = n.WriteRefused("device acknowledged another host", n.E_DETACHED)
                 else:
-                    err = n.WriteRefused("replaced", n.E_NONCE)
-                    err.replaced = True
+                    # A subclass, because #18's binding makes ``replaced`` a
+                    # read-only property; this works with either binding.
+                    class Replaced(n.WriteRefused):
+                        replaced = True
+                    err = Replaced("replaced", n.E_NONCE)
 
                 def flush(err=err):
                     raise err
