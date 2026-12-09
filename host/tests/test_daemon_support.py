@@ -91,14 +91,26 @@ class CheckedFakeDevice(FakeDevice):
             from nanoclaude.transport import TransportError
             raise TransportError("simulated USB disconnect")
         data = super().read_sector(address)
-        self.ops.append(("r", address))
+        self.ops.append(("r", address, self._passes_guard(address, data)))
         return data
+
+    def _passes_guard(self, address, data):
+        """Would this read let a host write go ahead? It must be the bound
+        mailbox's page 0, show the bound session (magic, version, pages,
+        nonce), and the app must have committed a frame within the write
+        window (plus this link's latency) of the read."""
+        if self.bound is None or address != self.bound[0]:
+            return False
+        if n.write_ok(data, self.bound[1])[0] != n.OK:
+            return False
+        last = self.app.last_frame_t
+        return last is not None and self.clock() - last <= n.WRITE_LIVE_MS / 1000 + self.latency
 
     def write_page(self, address, data):
         if not in_flush():
             self.outside_flush.append(address)
         super().write_page(address, data)
-        self.ops.append(("w", address))
+        self.ops.append(("w", address, None))
 
 
 class ScriptedBackend:
@@ -160,7 +172,7 @@ class CaptureLog:
     def __init__(self):
         self.records = []
 
-    def frame(self, direction, f, code=n.OK):
+    def frame(self, direction, f, code=n.OK, epoch=None):
         self.records.append(("frame", direction, n.Frame(f.type, bytes(f.payload), f.flags,
                                                           f.ref, f.arg, f.seq), code))
 
@@ -213,6 +225,15 @@ class Rig:
                                      f"(state {self.daemon.state}, ends {self.app.ends})")
             self.step()
 
+    def run_until_real(self, cond, real_s=10.0, what="condition"):
+        """For conditions that need real time to pass (backend threads)."""
+        end = time.monotonic() + real_s
+        while not cond():
+            if time.monotonic() > end:
+                raise AssertionError(f"timed out (real time) waiting for {what}")
+            self.step()
+            time.sleep(0.002)
+
     def run_for(self, seconds):
         end = self.clock.t + seconds
         while self.clock.t < end:
@@ -235,14 +256,14 @@ class Rig:
         tc.assertEqual(self.dev.guard_fired, [], "the fake device's guard fired")
         tc.assertEqual(self.dev.unsafe_writes, [], "a write landed outside a live session")
         tc.assertEqual(self.dev.outside_flush, [], "a write bypassed HostWriter.flush()")
-        # Every write is immediately preceded by a read of that mailbox's page 0.
-        for i, (kind, addr) in enumerate(self.dev.ops):
+        # Every write is immediately preceded by a read of that mailbox's
+        # page 0 that passed the guard: right session, app proven alive.
+        for i, (kind, addr, _) in enumerate(self.dev.ops):
             if kind == "w":
                 tc.assertGreater(i, 0)
-                prev_kind, prev_addr = self.dev.ops[i - 1]
                 page0 = addr - addr % n.MAILBOX_SIZE
-                tc.assertEqual((prev_kind, prev_addr), ("r", page0),
-                               f"write {i} at {addr:#x} not preceded by its page 0 read")
+                tc.assertEqual(self.dev.ops[i - 1], ("r", page0, True),
+                               f"write {i} at {addr:#x} not preceded by a passing page 0 read")
 
     def close(self):
         self.daemon.runner.cancel()

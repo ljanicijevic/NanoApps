@@ -155,6 +155,70 @@ class HelperGuardTest(unittest.TestCase):
         self.assertEqual(h.cmd("W 1", bytes(512)), "OK")
         self.assertEqual(self.finish(), [PAGE0 + 512, PAGE0 + 512])
 
+    def test_change_is_dated_at_the_earlier_read(self):
+        """Review round 1, finding 5: a change seen between reads 150 ms
+        apart dates from the earlier read, so 100 ms later it is 250 ms old."""
+        h = self.h
+        h.mailbox()
+        h.cmd(f"R {PAGE0:x}")
+        h.advance(150)
+        h.seed(PAGE0, header(hb=2))
+        h.cmd(f"R {PAGE0:x}")
+        h.advance(100)
+        self.assertEqual(h.cmd("W 1", bytes(512)), "REFUSED stale heartbeat")
+        self.assertEqual(self.finish(), [])
+
+    def test_stalled_earlier_read_proves_nothing(self):
+        """Review round 1, finding 2: the earlier read was issued 300 ms
+        before the later one completed. Dating by completion would make the
+        change look fresh; dating by issue time does not count it at all."""
+        h = self.h
+        h.mailbox()
+        self.assertEqual(h.cmd("D 12c"), "OK")          # next read takes 300 ms
+        h.cmd(f"R {PAGE0:x}")
+        h.seed(PAGE0, header(hb=2))
+        h.cmd(f"R {PAGE0:x}")
+        self.assertEqual(h.cmd("W 1", bytes(512)), "REFUSED stale heartbeat")
+        self.assertEqual(self.finish(), [])
+
+    def test_stalled_later_read_proves_nothing(self):
+        h = self.h
+        h.mailbox()
+        h.cmd(f"R {PAGE0:x}")
+        h.seed(PAGE0, header(hb=2))
+        h.cmd("D 12c")
+        h.cmd(f"R {PAGE0:x}")
+        self.assertEqual(h.cmd("W 1", bytes(512)), "REFUSED stale heartbeat")
+        self.assertEqual(self.finish(), [])
+
+    def test_stalled_guard_read_refuses(self):
+        h = self.h
+        h.mailbox()
+        h.make_live()
+        h.cmd("D fa")                                   # the guard read takes 250 ms
+        self.assertEqual(h.cmd("W 1", bytes(512)), "REFUSED stale heartbeat")
+        h.make_live(hb=7)
+        h.cmd("D 32")                                   # 50 ms: still inside the window
+        self.assertEqual(h.cmd("W 1", bytes(512)), "OK")
+        self.assertEqual(self.finish(), [PAGE0 + 512])
+
+    def test_slow_reads_count_only_within_the_window(self):
+        """Rule: a change counts if done(B) - issue(A) <= 200 ms."""
+        for read_ms, expect in ((80, "OK"), (120, "REFUSED stale heartbeat")):
+            with self.subTest(read_ms=read_ms):
+                h = Helper()
+                h.mailbox()
+                h.cmd(f"D {read_ms:x}")
+                h.cmd(f"R {PAGE0:x}")
+                h.seed(PAGE0, header(hb=2))
+                h.cmd(f"D {read_ms:x}")
+                h.cmd(f"R {PAGE0:x}")          # done(B) - issue(A) = 2 * read_ms
+                self.assertEqual(h.cmd("W 1", bytes(512)), expect)
+                rc, writes, _ = h.finish()
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(writes), 1 if expect == "OK" else 0)
+        self.finish()
+
     def test_session_checks_latch(self):
         cases = {
             "magic": header(magic=0),

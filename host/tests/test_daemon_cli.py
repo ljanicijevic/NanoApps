@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from nanoclaude.__main__ import build_parser
 
@@ -105,8 +106,48 @@ class CliTest(unittest.TestCase):
     @unittest.skipIf(HAVE_BACKENDS, "nanoclaude.backends (#5) is installed")
     def test_real_backends_need_issue_5(self):
         p = self.run_cli("--fake", str(self.fake), "--backend", "claude", "--timeout", "1")
-        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(p.returncode, 2, "a missing backend is a setup error")
         self.assertIn("--backend mock", p.stderr)
+
+    def test_backend_that_cannot_be_created_is_a_setup_error(self):
+        from nanoclaude import __main__ as cli
+
+        def broken(name):
+            raise cli.SetupError("backend 'api' is not available: no key")
+        with mock.patch.object(cli, "make_backend", broken):
+            self.assertEqual(cli.main(["run", "--fake", str(self.fake), "--backend", "api"]), 2)
+
+    def test_unexpected_exception_logs_exit_and_closes(self):
+        from nanoclaude import __main__ as cli
+        logs = []
+        real = cli.FrameLog
+
+        def capture(path):
+            log = real(path)
+            logs.append(log)
+            return log
+
+        def boom(self, timeout=None):
+            raise RuntimeError("unexpected")
+        with mock.patch.object(cli, "FrameLog", capture), \
+                mock.patch.object(cli.Daemon, "run", boom):
+            with self.assertRaises(RuntimeError):
+                cli.main(["run", "--fake", str(self.fake), "--backend", "mock",
+                          "--log", str(self.log)])
+        self.assertTrue(logs[0].f.closed)
+        recs = self.records()
+        self.assertEqual([r.get("event") for r in recs][-2:], ["exception", "exit"])
+        self.assertIsNone(recs[-1]["code"])
+
+    def test_frames_carry_the_session_epoch(self):
+        p = self.run_cli("--fake", str(self.fake), "--backend", "mock", "--inject", "hi",
+                         "--exit-after-end", "--log", str(self.log), "--timeout", "30")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        recs = self.records()
+        epoch = [r for r in recs if r.get("event") == "attach"][-1]["epoch"]
+        frames = [r for r in recs if "dir" in r]
+        self.assertTrue(frames)
+        self.assertEqual({r["epoch"] for r in frames}, {epoch})
 
 
 if __name__ == "__main__":

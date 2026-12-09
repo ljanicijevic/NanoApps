@@ -40,7 +40,8 @@ class ExchangeTest(RigTestCase):
         self.assertEqual(rig.exchange("Hi"), (1, n.END_OK))
         self.assertEqual(rig.backend.prompts, ["Hi"])
         self.assert_ordered_reply(rig, 1, "Hello from the host!")
-        self.assertEqual(rig.daemon.ends, [(1, n.END_OK)])
+        self.assertEqual([(x, st) for _, x, st in rig.daemon.ends], [(1, n.END_OK)])
+        self.assertEqual(rig.daemon.ends[0][0], rig.daemon.epoch)
 
     def test_multi_turn_keeps_the_backend(self):
         rig = self.rig(backend=ScriptedBackend(["one", "two"]))
@@ -187,7 +188,9 @@ class ExchangeTest(RigTestCase):
         rig.dev.mem.write(rig.app.address, bytes(page0))
         rig.daemon.step()
         self.assertEqual(rig.daemon.stats["rejected"], 1)
-        err = rig.log.sent(n.T_ERROR)[-1]
+        # Sent into the ring (logged as tx only once a flush delivers it).
+        err = [f for f in rig.log.sent(n.T_ERROR) + rig.daemon.unflushed
+               if f.type == n.T_ERROR][-1]
         self.assertEqual((err.arg, err.ref), (n.ERR_PROTOCOL, next_seq))
         self.assertIn("TEXT_DELTA", err.text)
 

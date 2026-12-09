@@ -77,12 +77,20 @@ class TransportTest(unittest.TestCase):
         self.assertEqual([v1 for _, v1, _ in parsed], list(range(44, 300)))
 
     def test_bad_ring(self):
+        """As the resident's ring_valid(): magic, count != 0, write_idx < 256,
+        write_idx == count % 256."""
         with self.assertRaises(t.DiscoveryError):
-            t.parse_trace_ring(bytes(t.TRACE_BYTES))
-        bad = bytearray(ring([]))
-        struct.pack_into("<I", bad, 4, 256)
+            t.parse_trace_ring(bytes(t.TRACE_BYTES))              # no magic
         with self.assertRaises(t.DiscoveryError):
-            t.parse_trace_ring(bytes(bad))
+            t.parse_trace_ring(ring([]))                          # count 0
+        one = [("NCMB", 0x0A5CB400, 1)]
+        self.assertEqual(t.parse_trace_ring(ring(one)), one)
+        for idx, count in ((256, 256), (2, 1), (0, 1), (5, 300)):
+            with self.subTest(idx=idx, count=count):
+                bad = bytearray(ring(one))
+                struct.pack_into("<II", bad, 4, idx, count)
+                with self.assertRaises(t.DiscoveryError):
+                    t.parse_trace_ring(bytes(bad))
 
     def test_find_mailbox(self):
         ram = DictRam()
@@ -95,6 +103,10 @@ class TransportTest(unittest.TestCase):
         ram.poke(t.BOOT_REPORT + t.TRACE_PTR_OFF, struct.pack("<I", 0x08000000))
         with self.assertRaises(t.DiscoveryError):
             ram.find_mailbox()                       # implausible ring pointer
+        ram.poke(t.BOOT_REPORT + t.TRACE_PTR_OFF, struct.pack("<I", 0x0A000000 - 8))
+        ram.poke(0x0A000000 - 8, ring([("NCMB", 0x0A5CB400, 0x1234)]))
+        with self.assertRaises(t.DiscoveryError):
+            ram.find_mailbox()                       # not 16-byte aligned
 
     def test_usb_transport_is_lazy(self):
         # Importing and referencing the class opens nothing; only the

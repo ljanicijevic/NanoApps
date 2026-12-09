@@ -65,7 +65,9 @@ def parse_trace_ring(data: bytes) -> list[tuple[str, int, int]]:
     if len(data) < TRACE_BYTES:
         raise DiscoveryError("short trace ring read")
     magic, idx, count, _ = struct.unpack_from("<IIII", data, 0)
-    if magic != TRACE_MAGIC or idx >= TRACE_SLOTS:
+    # The resident's own ring_valid() (sdk/hb_trace.c): magic, at least one
+    # entry, write_idx < 256 and write_idx == count mod 256.
+    if magic != TRACE_MAGIC or count == 0 or idx >= TRACE_SLOTS or count % TRACE_SLOTS != idx:
         raise DiscoveryError("trace ring header invalid")
     count = min(count, TRACE_SLOTS)
     out = []
@@ -120,7 +122,7 @@ class Transport:
         if struct.unpack_from("<I", report, BOOT_MAGIC_OFF)[0] != BOOT_MAGIC:
             raise DiscoveryError("no boot report from the resident")
         ring = struct.unpack_from("<I", report, TRACE_PTR_OFF)[0]
-        if not TRACE_LO <= ring < RAM_HI - TRACE_BYTES:
+        if ring % 16 or not TRACE_LO <= ring < RAM_HI - TRACE_BYTES:
             raise DiscoveryError(f"implausible trace ring pointer {ring:#x}")
         return newest_mailbox(parse_trace_ring(self.read(ring, TRACE_BYTES)))
 

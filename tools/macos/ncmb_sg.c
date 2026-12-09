@@ -14,11 +14,18 @@
  *     nonce. A mismatch latches: every later write is refused until a new `M`.
  *   - Liveness: the helper records the device heartbeat (page 0 word 3) from
  *     every page 0 read it makes for the bound mailbox (its guard reads and
- *     any `R` of page 0). A change counts only when seen between two reads at
- *     most 200 ms apart, dated at the earlier read. A write is allowed only
- *     while the last change is at most 200 ms old (NCP_WRITE_LIVE_MS). This
- *     is the rule of ncproto.LivenessGuard, re-implemented here so that a bug
- *     or a bypass above the helper still cannot write to a dead mailbox.
+ *     any `R` of page 0), with two times per read: `issue`, taken just before
+ *     the SCSI read is issued, and `done`, taken just after it completes. For
+ *     two consecutive such reads A then B whose heartbeats differ, the change
+ *     counts only if done(B) - issue(A) <= 200 ms, and it is dated at
+ *     issue(A): the device committed a frame no earlier than that. A write is
+ *     allowed only if now - (date of the last counted change) <= 200 ms
+ *     (NCP_WRITE_LIVE_MS), with "now" read immediately before the write is
+ *     issued. A read that stalls (the SCSI timeout is 5 s) can therefore
+ *     never move the proven time forward. This is the rule of
+ *     ncproto.LivenessGuard, made conservative about read duration and
+ *     re-implemented here so that a bug or a bypass above the helper still
+ *     cannot write to a dead mailbox.
  *   - Any SCSI error ends the helper (exit 4). It never reopens the device:
  *     a reconnect would invalidate the mailbox address, so the daemon must
  *     start a new helper and rediscover.
@@ -43,7 +50,8 @@
  *
  * Built with -DNCMB_SG_TEST, IOKit is replaced by a sparse simulated RAM
  * (sectors seeded with `S <addr>` + 512 bytes; unseeded sectors read as zero
- * and a write to one aborts), and `T <ms>` moves the helper's clock forward.
+ * and a write to one aborts), `T <ms>` moves the helper's clock forward, and
+ * `D <ms>` makes the next simulated SCSI read take that long (a stall).
  * With NCMB_SG_TRACE=1 in the environment every write is logged to stderr as
  * "WRITE <addr>". host/tests/test_transport_helper.py tests the parser and
  * the guard on that build; no iPod is touched.
@@ -185,6 +193,7 @@ static void backend_close(void)
 static struct { uint32_t addr; unsigned char data[SECTOR]; } sim[SIM_SECTORS];
 static int sim_n;
 static int trace_writes;
+static uint64_t stall_us;          /* `D`: the next read takes this long */
 
 static int sim_find(uint32_t addr)
 {
@@ -196,6 +205,7 @@ static int sim_find(uint32_t addr)
 static int c698(unsigned char sub, uint32_t addr, int write)
 {
     int i = sim_find(addr);
+    if (!write && stall_us) { clock_offset_us += stall_us; stall_us = 0; }
     if (write) {
         if (trace_writes) { fprintf(stderr, "WRITE %08x\n", addr); fflush(stderr); }
         if (sub != 1 || i < 0) abort();          /* a stray write: fail loudly */
@@ -239,7 +249,7 @@ static struct {
     uint32_t page0, nonce;
     int have_last, have_change;
     uint32_t last_hb;
-    uint64_t last_t, change_t;
+    uint64_t last_issue, change_t;
 } mb;
 
 static uint32_t le32(const unsigned char *p)
@@ -249,10 +259,10 @@ static uint32_t le32(const unsigned char *p)
 
 static uint32_t le16(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
 
-/* Check a page 0 image just read (in buf) and feed the heartbeat to the
- * liveness rule. Returns NULL if the session is intact, else the refusal
- * kind, and latches. */
-static const char *observe_page0(uint64_t now)
+/* Check a page 0 image just read (in buf), issued at `issue` and completed
+ * at `done`, and feed the heartbeat to the liveness rule. Returns NULL if
+ * the session is intact, else the refusal kind, and latches. */
+static const char *observe_page0(uint64_t issue, uint64_t done)
 {
     const char *why = NULL;
     if (le32(buf) != NCMB_MAGIC) why = "magic";
@@ -260,11 +270,11 @@ static const char *observe_page0(uint64_t now)
     else if (le32(buf + 8) != mb.nonce) why = "nonce";
     if (why) { mb.latched = 1; mb.latch_why = why; return why; }
     uint32_t hb = le32(buf + 12);
-    if (mb.have_last && hb != mb.last_hb && now - mb.last_t <= LIVE_US) {
-        mb.change_t = mb.last_t;
+    if (mb.have_last && hb != mb.last_hb && done - mb.last_issue <= LIVE_US) {
+        mb.change_t = mb.last_issue;            /* conservative: the earlier issue */
         mb.have_change = 1;
     }
-    mb.last_hb = hb; mb.last_t = now; mb.have_last = 1;
+    mb.last_hb = hb; mb.last_issue = issue; mb.have_last = 1;
     return NULL;
 }
 
@@ -340,8 +350,9 @@ int main(int argc, char **argv)
         if (line[0] == 'R') {
             if (parse(line, 1, &a, 0)) { rc = bad_line("malformed read"); break; }
             if (!aligned_ram(a, SECTOR)) { reply("ERR range\n"); continue; }
+            uint64_t issue = now_us();
             if (c698(2, a, 0)) { reply("ERR scsi; exiting\n"); rc = 4; break; }
-            if (mb.bound && !mb.latched && a == mb.page0) observe_page0(now_us());
+            if (mb.bound && !mb.latched && a == mb.page0) observe_page0(issue, now_us());
             reply("OK\n");
             fwrite(buf, 1, SECTOR, stdout); fflush(stdout);
         } else if (line[0] == 'M') {
@@ -358,12 +369,13 @@ int main(int argc, char **argv)
             if (!mb.bound) { reply("REFUSED unbound\n"); continue; }
             if (a < 1 || a >= PAGES) { reply("REFUSED page\n"); continue; }
             if (mb.latched) { printf("REFUSED latched %s\n", mb.latch_why); fflush(stdout); continue; }
+            uint64_t issue = now_us();
             if (c698(2, mb.page0, 0)) { reply("ERR scsi; exiting\n"); rc = 4; break; }
-            uint64_t t = now_us();
-            const char *why = observe_page0(t);
+            const char *why = observe_page0(issue, now_us());
             if (why) { printf("REFUSED %s %08x %08x\n", why, le32(buf), le32(buf + 8)); fflush(stdout); continue; }
-            if (!live(t)) { reply("REFUSED stale heartbeat\n"); continue; }
             memcpy(buf, payload, SECTOR);
+            /* Re-check against the clock immediately before issuing the write. */
+            if (!live(now_us())) { reply("REFUSED stale heartbeat\n"); continue; }
             if (c698(1, mb.page0 + a * SECTOR, 1)) { reply("ERR scsi; exiting\n"); rc = 4; break; }
             reply("OK\n");
 #ifdef NCMB_SG_TEST
@@ -376,6 +388,10 @@ int main(int argc, char **argv)
         } else if (line[0] == 'T') {
             if (parse(line, 1, &a, 0)) { rc = bad_line("malformed time"); break; }
             clock_offset_us += (uint64_t)a * 1000u;
+            reply("OK\n");
+        } else if (line[0] == 'D') {
+            if (parse(line, 1, &a, 0)) { rc = bad_line("malformed stall"); break; }
+            stall_us = (uint64_t)a * 1000u;
             reply("OK\n");
 #endif
         } else {

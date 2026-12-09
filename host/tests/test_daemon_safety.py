@@ -8,9 +8,17 @@ import secrets
 import unittest
 
 from nanoclaude import ncproto as n
-from nanoclaude.daemon import EXIT_LOST, IDLE_POLL_S, STREAM_POLL_S, Daemon
+import subprocess
+import sys
+import threading
+import time
 
-from tests.test_daemon_support import REPO, RigTestCase, ScriptedBackend, build_ncproto
+from nanoclaude import daemon as daemon_mod
+from nanoclaude.daemon import (EXIT_LOST, IDLE_POLL_S, RECONNECT_TRIES, STALE_POLL_S,
+                               STREAM_POLL_S, BackendRunner, Daemon, host_clock, next_token)
+
+from tests.test_daemon_support import (REPO, RigTestCase, ScriptedBackend, build_ncproto,
+                                       in_flush)
 
 
 def setUpModule():
@@ -47,7 +55,7 @@ class NonceChangeTest(RigTestCase):
         for offset in range(0, 24, 3):
             with self.subTest(read_offset=offset):
                 rig = streaming_rig(self)
-                state = {"mark": None}
+                state = {"mark": None, "logmark": None}
                 start_reads = rig.dev.reads
 
                 def hook(dev, kind, state=state, at=start_reads + offset):
@@ -56,6 +64,7 @@ class NonceChangeTest(RigTestCase):
                         # Re-initialise the same block with a new nonce, heartbeat running.
                         dev.app.launch(address=dev.app.address, publish=False)
                         state["mark"] = len(dev.writes)
+                        state["logmark"] = len(rig.log.records)
                 rig.dev.hooks.append(hook)
                 rig.run_for(10)
                 self.assertIsNotNone(state["mark"])
@@ -66,6 +75,10 @@ class NonceChangeTest(RigTestCase):
                 self.assertGreaterEqual(rig.backend.cancels, 1)
                 self.assertTrue(rig.backend.finished.wait(5))
                 self.assertTrue(rig.log.events("detach"))
+                # Frames put in the ring after the change never reached the
+                # device, so the log must not show them as sent.
+                after = rig.log.records[state["logmark"]:]
+                self.assertEqual([r for r in after if r[0] == "frame" and r[1] == "tx"], [])
 
 
 class AppExitTest(RigTestCase):
@@ -96,11 +109,34 @@ class AppExitTest(RigTestCase):
         self.assertEqual(late, [], "a write landed after the write window")
         self.assertTrue(rig.log.events("write_waiting"))
         self.assertTrue(rig.log.events("device_offline"))
-        # Liveness-only refusal keeps polling below 200 ms but not tightly:
-        # 10 page 0 reads a second plus one trace-ring discovery (10 sectors).
-        reads = rig.dev.reads
-        rig.run_for(10)
-        self.assertLessEqual(rig.dev.reads - reads, 10 * (10 + 11))
+
+    def test_poll_rate_while_device_silent(self):
+        """Liveness-only refusal keeps polling below 200 ms but not tightly:
+        one page 0 read per 100 ms cycle, plus one trace-ring discovery per
+        second. Counted exactly, on a virtual clock, with no backend thread."""
+        rig = self.rig()
+        rig.handshake()
+        rig.exchange("one")
+        rig.app.exit(teardown=False)
+        rig.run_until(lambda: rig.daemon.offline_reported, what="offline")
+        rig.run_for(1.0)
+        discoveries = []
+        real_find = rig.dev.find_mailbox
+
+        def counting_find():
+            discoveries.append(rig.clock.t)
+            return real_find()
+        rig.dev.find_mailbox = counting_find
+        reads, writes, intervals = rig.dev.reads, len(rig.dev.writes), []
+        end = rig.clock.t + 10
+        while rig.clock.t < end - 1e-9:
+            intervals.append(rig.step())
+        self.assertEqual(set(intervals), {STALE_POLL_S})
+        self.assertEqual(len(intervals), 100)
+        self.assertEqual(len(discoveries), 10)
+        boot_and_ring = 2 + 9                 # boot report sectors + trace ring sectors
+        self.assertEqual(rig.dev.reads - reads, len(intervals) + boot_and_ring * len(discoveries))
+        self.assertEqual(len(rig.dev.writes), writes)
 
     def test_relaunch_at_new_address_without_teardown(self):
         rig = streaming_rig(self)
@@ -272,7 +308,7 @@ class TransportLossTest(RigTestCase):
         first_write = next(i for i, op in enumerate(new.ops) if op[0] == "w")
         from nanoclaude.transport import BOOT_REPORT
         boot_sector = BOOT_REPORT - BOOT_REPORT % 512
-        self.assertIn(("r", boot_sector), new.ops[:first_write],
+        self.assertIn(("r", boot_sector), [op[:2] for op in new.ops[:first_write]],
                       "discovery (trace ring) ran before the first write")
         self.assertIsNotNone(new.bound)
         rig.dev = new                          # tearDown checks the new link's write log
@@ -280,3 +316,372 @@ class TransportLossTest(RigTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SlowCancelBackend:
+    """Notices cancel() late, as a subprocess-backed backend does: after the
+    first chunk it blocks until released, then yields (or raises) once more.
+    Later streams reply normally."""
+
+    def __init__(self, late="OLD-LATE "):
+        self.late = late
+        self.release = threading.Event()
+        self.calls = 0
+        self.cancels = 0
+        self.resets = 0
+        self.prompts = []
+
+    def stream(self, prompt):
+        self.calls += 1
+        self.prompts.append(prompt)
+        if self.calls == 1:
+            yield "old-1 "
+            self.release.wait(10)
+            if isinstance(self.late, Exception):
+                raise self.late
+            yield self.late
+            return
+        yield "fresh reply"
+
+    def cancel(self):
+        self.cancels += 1
+
+    def reset(self):
+        self.resets += 1
+
+
+class CrossSessionTest(RigTestCase):
+    """Review round 1, finding 1: exchange ids restart at 1 in every
+    session, so nothing a previous session's backend thread produces may be
+    taken for the new session's exchange 1."""
+
+    def check_no_leak(self, late, new_session):
+        be = SlowCancelBackend(late)
+        rig = self.rig(backend=be)
+        self.addCleanup(be.release.set)
+        rig.handshake()
+        rig.app.prompt("first")
+        rig.run_until(lambda: "old-1" in rig.app.transcripts.get(1, ""), what="first chunk")
+        new_session(rig)
+        rig.handshake()
+        rig.app.prompt("second")
+        rig.run_until(lambda: rig.daemon.exchange == 1, what="new exchange 1")
+        rig.run_for(0.2)
+        be.release.set()                      # the old stream wakes up and yields once more
+        rig.run_until_real(lambda: [e for e in rig.app.ends if e[1] >= 0],
+                           what="END of the new exchange")
+        # (A re-attach ends the open exchange locally on the device: status -1.)
+        self.assertEqual([e for e in rig.app.ends if e[1] >= 0], [(1, n.END_OK)])
+        self.assertEqual(rig.app.transcripts[1], "fresh reply")
+        self.assertEqual(be.prompts, ["first", "second"])
+        self.assertGreaterEqual(be.cancels, 1)
+
+    def relaunch(self, rig):
+        rig.app.exit(teardown=True)
+        rig.run_for(1)
+        rig.app.launch()
+
+    def reattach(self, rig):
+        rig.daemon._detach("simulated NCP_E_CORRUPT")   # same device session, new epoch
+
+    def test_late_text_after_relaunch(self):
+        self.check_no_leak("OLD-LATE ", self.relaunch)
+
+    def test_late_error_after_relaunch(self):
+        self.check_no_leak(RuntimeError("old failure"), self.relaunch)
+
+    def test_late_text_after_reattach(self):
+        self.check_no_leak("OLD-LATE ", self.reattach)
+
+    def test_runner_generations_never_repeat_and_cancel_drains(self):
+        a = BackendRunner(ScriptedBackend(["x"]))
+        b = BackendRunner(ScriptedBackend(["y"]))
+        gens = [a.start("p"), b.start("q"), a.start("r")]
+        self.assertEqual(len(set(gens)), 3)
+        self.assertEqual(gens, sorted(gens))
+        deadline = time.monotonic() + 5
+        while a.q.empty() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        a.cancel()
+        self.assertEqual(a.drain(), [])
+        a._put(gens[2], "text", "late")       # a cancelled generation puts nothing
+        self.assertEqual(a.drain(), [])
+        tokens = [next_token() for _ in range(5)]
+        self.assertEqual(len(set(tokens)), 5)
+        self.assertNotIn(0, tokens)
+
+
+class HungBackend:
+    """Ignores cancel(): stream() blocks until the test releases it."""
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.calls = 0
+        self.cancels = 0
+        self.resets = 0
+
+    def stream(self, prompt):
+        self.calls += 1
+        if self.calls == 1:
+            yield "a"
+            self.release.wait(30)
+            return
+        yield f"reply {self.calls}"
+
+    def cancel(self):
+        self.cancels += 1
+
+    def reset(self):
+        self.resets += 1
+
+
+class HungBackendTest(RigTestCase):
+    def test_watchdog_fails_later_exchanges_with_error(self):
+        be = HungBackend()
+        rig = self.rig(backend=be, daemon_kw={"backend_hang_s": 0.3})
+        self.addCleanup(be.release.set)
+        rig.handshake()
+        rig.app.prompt("one")
+        rig.run_until_real(lambda: rig.app.transcripts.get(1), what="first chunk")
+        rig.app.cancel()
+        rig.run_until(lambda: [f for f in rig.app.received if f.type == n.T_END],
+                      what="END 1")
+        self.assertEqual([(f.ref, f.arg) for f in rig.app.received if f.type == n.T_END],
+                         [(1, n.END_CANCELLED)])
+        for xid in (2, 3):
+            rig.app.prompt("next")
+            rig.run_until_real(lambda: len(rig.app.ends) == xid - 1, what=f"END {xid}")
+            self.assertEqual(rig.app.ends[-1], (xid, n.END_ERROR))
+            err = [e for e in rig.app.errors if e[0] == xid]
+            self.assertEqual(err[0][1], n.ERR_BACKEND)
+            self.assertIn("has not stopped", err[0][2])
+        self.assertEqual(be.calls, 1, "no second stream() while the first is stuck")
+        self.assertEqual(rig.daemon.stats["backend_hung"], 2)
+        self.assertEqual(len(rig.log.events("backend_hung")), 2)
+        be.release.set()                      # the stuck stream finally ends
+        rig.run_until_real(lambda: rig.daemon.runner.streaming is None, what="stream ended")
+        rig.app.prompt("after")
+        rig.run_until_real(lambda: len(rig.app.ends) == 3, what="END 4")
+        self.assertEqual(rig.app.ends[-1], (4, n.END_OK))
+        self.assertEqual(rig.app.transcripts[4], "reply 2")
+
+
+class ReassemblyTest(RigTestCase):
+    def test_cancel_drops_partial_prompt(self):
+        rig = self.rig()
+        rig.handshake()
+        rig.app.out.append(n.Frame(n.T_PROMPT, b"part one ", flags=n.F_MORE, ref=1))
+        rig.run_until(lambda: 1 in rig.daemon.prompt_parts, what="fragment")
+        rig.app.out.append(n.Frame(n.T_CANCEL, ref=1))
+        rig.run_until(lambda: not rig.daemon.prompt_parts, what="buffer dropped")
+        rig.run_for(1)
+        self.assertEqual(rig.backend.prompts, [])
+        self.assertEqual([f for f in rig.app.received if f.type == n.T_END], [])
+
+
+class RetryAcrossSessionsTest(RigTestCase):
+    def test_inject_resent_when_session_ends_before_delivery(self):
+        rig = self.rig(backend=ScriptedBackend(["ok"]),
+                       daemon_kw={"inject": "hello", "exit_after_end": True})
+        fired = []
+
+        def hook(dev, kind):
+            d = rig.daemon
+            if not fired and kind == "read" and d.inject_queued and not d.inject_done:
+                fired.append(dev.reads)
+                dev.app.exit(teardown=True)   # the guard read sees the magic gone
+        rig.dev.hooks.append(hook)
+        rig.run_until(lambda: fired and rig.daemon.state == "discover", what="session lost")
+        self.assertFalse(rig.daemon.inject_done)
+        rig.app.launch()
+        rig.run_until(lambda: rig.daemon.exit_code is not None, what="exit")
+        self.assertEqual(rig.daemon.exit_code, 0)
+        self.assertEqual(rig.backend.prompts, ["hello"])
+        injects = [f for f in rig.app.received if f.type == n.T_DEBUG_INJECT]
+        self.assertEqual(len(injects), 1)
+
+    def test_screenshot_requested_again_in_next_session(self):
+        rig = self.rig(backend=ScriptedBackend(["ok"]),
+                       daemon_kw={"inject": "snap", "screenshot": True, "exit_after_end": True})
+        fired = []
+
+        def hook(dev, kind):
+            d = rig.daemon
+            if (not fired and kind == "read" and d.screenshot_wait is not None
+                    and any(f.type == n.T_DEBUG_SCREENSHOT for f in d.unflushed)):
+                fired.append(d.screenshot_wait)
+                dev.app.exit(teardown=True)
+        rig.dev.hooks.append(hook)
+        rig.run_until(lambda: fired and rig.daemon.state == "discover", what="session lost")
+        self.assertTrue(rig.daemon.screenshot_pending)
+        rig.app.launch()
+        rig.run_until(lambda: rig.daemon.exit_code is not None, what="exit")
+        self.assertEqual(rig.daemon.exit_code, 0)
+        token = rig.daemon.screenshot_results[0][0]
+        self.assertNotEqual(token, fired[0], "a fresh token in the new session")
+        self.assertEqual(rig.app.screenshots, [token])
+
+
+class ReconnectTest(RigTestCase):
+    def test_failed_reopen_is_bounded(self):
+        for exc in (OSError("spawn failed"), subprocess.CalledProcessError(1, ["xcrun"]),
+                    daemon_mod.TransportError("no iPod")):
+            with self.subTest(exc=type(exc).__name__):
+                rig = self.rig()
+                rig.handshake()
+                attempts = []
+
+                def reopen(exc=exc, attempts=attempts, rig=rig):
+                    attempts.append(rig.clock.t)
+                    raise exc
+                rig.daemon.reopen = reopen
+                rig.dev.fail_reads_after = rig.dev.reads
+                start = rig.clock.t
+                self.assertEqual(rig.daemon.run(timeout=600), EXIT_LOST)
+                self.assertEqual(len(attempts), RECONNECT_TRIES)
+                gaps = [round(b - a) for a, b in zip(attempts, attempts[1:])]
+                self.assertEqual(gaps, [1, 2, 4, 8, 10, 10, 10][:len(gaps)])
+                self.assertLess(rig.clock.t - start, 120)
+                self.assertEqual(len(rig.log.events("reopen_failed")), RECONNECT_TRIES)
+                rig.dev.fail_reads_after = None
+
+
+class ClockTest(RigTestCase):
+    def test_default_clock_counts_through_sleep(self):
+        clock = host_clock()
+        if sys.platform == "darwin":
+            self.assertIs(clock.func, time.clock_gettime)
+            self.assertEqual(clock.args, (time.CLOCK_MONOTONIC,))
+        elif hasattr(time, "CLOCK_BOOTTIME"):
+            self.assertEqual(clock.args, (time.CLOCK_BOOTTIME,))
+        d = Daemon(None, ScriptedBackend())
+        self.assertIsInstance(d.clock(), float)
+        rig = self.rig()
+        rig.handshake()
+        self.assertIs(rig.daemon.writer.clock, rig.daemon.clock)
+        self.assertIs(rig.daemon.writer.guard.clock, rig.daemon.clock)
+
+
+def adopt_foreign_host(dev, epoch=0x0DD0E90C):
+    """Another daemon attaches: the device adopts a host header with a new
+    epoch (written straight into the fake RAM, as that daemon's write)."""
+    s = n.Session.host(dev.mem.read(dev.app.address, 512), dev.app.nonce, epoch)
+    dev.mem.write(dev.app.address + n.HOST_AREA_OFF, s.host_area)
+    dev.app.frame()
+
+
+class ReplacedTest(RigTestCase):
+    """A daemon replaced by another host never attaches to that address and
+    nonce again, whichever call tells it (review of PR #21)."""
+
+    def assert_never_reattaches(self, rig, key):
+        attaches = rig.daemon.stats["attaches"]
+        rig.run_for(10)
+        self.assertEqual(rig.daemon.stats["attaches"], attaches, "re-attached to a taken mailbox")
+        self.assertIn(key, rig.daemon.refused)
+        self.assertNotEqual(rig.daemon.state, "active")
+        self.assertTrue(rig.log.events("detach")[-1]["replaced"])
+
+    def test_adopted_while_inside_flush(self):
+        rig = self.rig(backend=ScriptedBackend(["x" * 3000], chunk=100))
+        rig.handshake()
+        key = (rig.app.address, rig.app.nonce)
+        fired = []
+
+        def hook(dev, kind):
+            if not fired and kind == "read" and in_flush() and rig.backend.prompts:
+                fired.append(dev.reads)
+                adopt_foreign_host(dev)
+        rig.dev.hooks.append(hook)
+        rig.app.prompt("go")
+        rig.run_until(lambda: fired, what="adoption during flush")
+        rig.run_until(lambda: rig.daemon.state == "discover", what="detach")
+        sessions = rig.app.sessions
+        self.assert_never_reattaches(rig, key)
+        self.assertEqual(rig.app.sessions, sessions, "the device was not taken back")
+
+    def test_write_refused_detached_from_flush(self):
+        """The binding of #18 reports the replacement from flush() itself:
+        WriteRefused with code E_DETACHED, or with a ``replaced`` marker."""
+        for marker in ("code", "attribute"):
+            with self.subTest(marker=marker):
+                rig = self.rig()
+                rig.handshake()
+                key = (rig.app.address, rig.app.nonce)
+                if marker == "code":
+                    err = n.WriteRefused("device acknowledged another host", n.E_DETACHED)
+                else:
+                    err = n.WriteRefused("replaced", n.E_NONCE)
+                    err.replaced = True
+
+                def flush(err=err):
+                    raise err
+                rig.daemon.writer.flush = flush
+                rig.daemon.dirty = True
+                rig.daemon._flush()
+                self.assertEqual(rig.daemon.state, "discover")
+                self.assert_never_reattaches(rig, key)
+
+    def test_magic_nonce_corrupt_still_reattach(self):
+        rig = self.rig()
+        rig.handshake()
+        for code in (n.E_MAGIC, n.E_NONCE, n.E_VERSION, n.E_CORRUPT):
+            self.assertFalse(daemon_mod.replaced(code))
+        self.assertTrue(daemon_mod.replaced(n.E_DETACHED))
+        rig.daemon.writer.flush = lambda: (_ for _ in ()).throw(
+            n.WriteRefused("page 0 refused: E_NONCE", n.E_NONCE))
+        rig.daemon.dirty = True
+        rig.daemon._flush()
+        rig.handshake()
+        self.assertEqual(rig.daemon.stats["attaches"], 2)
+        self.assertEqual(rig.daemon.refused, set())
+
+
+class TwoDaemonsTest(RigTestCase):
+    def test_no_back_and_forth(self):
+        from nanoclaude.transport import Transport
+
+        class View(Transport):
+            """A second daemon's link to the same fake iPod."""
+
+            def __init__(self, dev):
+                self.dev = dev
+                self.bound = None
+
+            def read_sector(self, address):
+                self.dev.bound = self.bound
+                return self.dev.read_sector(address)
+
+            def bind_mailbox(self, address, nonce):
+                self.bound = (address, nonce)
+                self.dev.bound = self.bound
+
+            def write_page(self, address, data):
+                self.dev.bound = self.bound
+                self.dev.write_page(address, data)
+
+        rig = self.rig(backend=ScriptedBackend(["from A"]))
+        a = rig.daemon
+        a.transport = View(rig.dev)
+        rig.handshake()
+        b = Daemon(View(rig.dev), ScriptedBackend(["from B"]), clock=rig.clock,
+                   sleep=rig.clock.sleep)
+        end = rig.clock.t + 20
+        while rig.clock.t < end:
+            a.step()
+            b.step()
+            rig.clock.sleep(0.02)
+        self.assertEqual(a.stats["attaches"], 1)
+        self.assertEqual(b.stats["attaches"], 1)
+        self.assertEqual(b.state, "active")
+        self.assertNotEqual(a.state, "active")
+        self.assertEqual(rig.app.sessions, 2, "the device changed hosts exactly once")
+        self.assertIn((rig.app.address, rig.app.nonce), a.refused)
+        rig.app.prompt("who?")
+        end = rig.clock.t + 10
+        while not rig.app.ends and rig.clock.t < end:
+            a.step()
+            b.step()
+            rig.clock.sleep(0.02)
+        self.assertEqual(rig.app.transcripts[1], "from B")
+        b.runner.cancel()

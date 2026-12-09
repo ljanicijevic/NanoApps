@@ -94,12 +94,13 @@ class FileMemory:
 
 
 def install_resident(mem) -> None:
-    """Boot report and an empty trace ring, as the NanoApps resident leaves them."""
+    """Boot report and a trace ring with one entry, as the NanoApps resident leaves them."""
     report = bytearray(TRACE_PTR_OFF + 4)
     struct.pack_into("<I", report, BOOT_MAGIC_OFF, BOOT_MAGIC)
     struct.pack_into("<I", report, TRACE_PTR_OFF, TRACE_RING)
     mem.write(BOOT_REPORT, bytes(report))
     mem.write(TRACE_RING, struct.pack("<IIII", TRACE_MAGIC, 0, 0, 0))
+    trace_log(mem, "BOOT", 0, 0)             # the resident logs before any app runs
 
 
 def trace_log(mem, tag: str, v1: int, v2: int) -> None:
