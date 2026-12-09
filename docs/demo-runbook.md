@@ -249,9 +249,22 @@ Healthy: `attach`, `peer_hello` (caps 3), then for each prompt `rx PROMPT`,
   (a new conversation). No daemon restart needed. If the iPod rebooted, the
   USB link drops: the daemon retries the helper up to 8 times (about 45 s)
   and then exits 3. Restart it with B2 once the app is open again.
-- **The daemon died or was stopped:** the iPod shows "Host lost" after 5 s.
-  Re-run the B2 command; the app re-adopts the new host within a second and
-  shows "Connected". The iPod transcript stays; Claude's context starts fresh.
+- **The daemon died or was stopped:** the iPod shows "Host lost" after 5 s
+  (soak run, 9 Dec: `NCMBLOST` about 5 s after Ctrl-C). If a reply was
+  streaming, it stops mid-sentence and stays open (Cancel still shown); Send
+  is refused while "Host lost". Re-run the B2 command: the app re-adopts the
+  new host within a second, shows "Connected", and closes the interrupted
+  reply with an error note (by the code: "host reconnected"). The iPod
+  transcript stays, but **Claude's context starts fresh**: a prompt that
+  refers back ("what were you telling me?") gets "I don't have any earlier
+  chat". After a restart, ask self-contained prompts. A Ctrl-C ends the daemon
+  by SIGTERM (the lock wrapper's way), so its log has no final `exit` line and
+  an empty `nanoclaude-cc-*` temporary directory may be left; both harmless.
+- **`./start remount` while the daemon runs:** it cannot run. The daemon holds
+  the device lock, so `devlock.py` waits (with `--wait 10` it gives up with
+  exit 75 after 10 s, "lock is held by another process"). Ctrl-C the daemon
+  first, every time. (9 Dec soak: the remount never ran and the reply in
+  progress completed normally.)
 - **A reply hangs:** press Cancel on the iPod. If the daemon logs
   `backend_hung` (Claude did not stop 10 s after cancel), Ctrl-C and restart it.
 - **Nothing works:** Ctrl-C the daemon, then A12 (remount), and fall back to rung 3.
