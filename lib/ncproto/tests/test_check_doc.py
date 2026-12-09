@@ -73,6 +73,42 @@ class CheckDocTest(unittest.TestCase):
         code, _ = self.run_check(self.with_header_lines("#define NCP_EXPR (NCP_PAGE_SIZE * 2)"))
         self.assertEqual(code, 1)
 
+    # Review round 1 of PR #21, finding 2: preprocessor tricks.
+    def test_digraph_redefine_rejected(self):
+        text = HEADER.read_text().replace(
+            "#endif /* NCPROTO_H */",
+            "%:undef NCP_TORN_RETRIES\n%:define NCP_TORN_RETRIES 8\n#endif /* NCPROTO_H */")
+        self.assertNotEqual(text, HEADER.read_text())
+        code, err = self.run_check(text)
+        self.assertEqual(code, 1)
+        self.assertIn("NCP_TORN_RETRIES", err)
+
+    def test_undef_redefine_rejected(self):
+        text = HEADER.read_text().replace(
+            "#endif /* NCPROTO_H */",
+            "#undef NCP_TORN_RETRIES\n#define NCP_TORN_RETRIES 8\n#endif /* NCPROTO_H */")
+        code, err = self.run_check(text)
+        self.assertEqual(code, 1)
+        self.assertIn("NCP_TORN_RETRIES", err)
+
+    def test_undef_alone_rejected(self):
+        text = HEADER.read_text().replace(
+            "#endif /* NCPROTO_H */", "#undef NCP_PROMPT_MAX\n#endif /* NCPROTO_H */")
+        self.assertEqual(self.run_check(text)[0], 1)
+
+    def test_comment_inside_directive_rejected(self):
+        code, err = self.run_check(self.with_header_lines("#  /* x */ define NCP_TORN_RETRIES_X 1"))
+        self.assertEqual(code, 1)
+        self.assertIn("NCP_TORN_RETRIES_X", err)
+
+    def test_trigraph_directive_rejected(self):
+        code, _ = self.run_check(self.with_header_lines("??=define NCP_TRI 3"))
+        self.assertEqual(code, 1)
+
+    def test_line_continuation_name_rejected(self):
+        code, _ = self.run_check(self.with_header_lines("#define NCP_SPLIT\\\n 3"))
+        self.assertEqual(code, 1)
+
     def test_prose_value_checked(self):
         doc = DOC.read_text().replace("`NCP_TORN_MIN_MS` = 500", "`NCP_TORN_MIN_MS` = 50", 1)
         self.assertNotEqual(doc, DOC.read_text())

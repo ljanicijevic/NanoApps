@@ -442,6 +442,18 @@ static int peer_moves_ok(const ncp_session *s, uint32_t head, uint32_t tail)
     return 1;
 }
 
+/* A CRC-valid header whose heartbeat is behind the last one accepted is an
+ * older copy of the peer header (a stale read), never a new state: the
+ * owner increments the heartbeat on every commit. */
+static int hb_behind(uint32_t hb, uint32_t last)
+{
+    return ((hb - last) & 0x80000000u) != 0;
+}
+
+/* Host role: ncp_session.retired[] is a device-only list, so the host keeps
+ * the device epoch it saw at attach in retired[0] (no layout change). */
+#define HOST_ATTACH_DEV_EPOCH(s) ((s)->retired[0])
+
 static void reset_stream(ncp_session *s)
 {
     s->tx_seq = 1;
@@ -509,6 +521,9 @@ int ncp_dev_poll(ncp_session *s)
         return NCP_E_CORRUPT;
     if (epoch_retired(s, v.epoch))
         return NCP_E_DETACHED;         /* a replaced host wrote once more: ignore it */
+    if (v.epoch == s->epoch && hb_behind(v.heartbeat, s->peer_heartbeat))
+        /* An older copy of the header we hold: keep the previous view. */
+        return (s->state & ST_ATTACHED) ? NCP_E_TORN : NCP_E_DETACHED;
 
     if (!(s->state & ST_ATTACHED) && v.epoch == s->epoch) {
         /* The host we already hold is back after a spell in which its header
@@ -597,6 +612,7 @@ int ncp_host_attach(ncp_session *s, uint8_t *mb, uint32_t nonce,
     s->rx_tail = v.head;               /* skip anything already in the D2H ring */
     s->peer_head = v.head;
     s->peer_heartbeat = v.heartbeat;
+    HOST_ATTACH_DEV_EPOCH(s) = v.epoch;
     reset_stream(s);
 
     memset(mb + NCP_HOST_AREA_OFF, 0, NCP_HOST_AREA_SIZE);
@@ -628,8 +644,17 @@ int ncp_host_poll(ncp_session *s)
             s->state |= ST_REPLACED;
             return NCP_E_DETACHED;
         }
+        if (v.epoch != HOST_ATTACH_DEV_EPOCH(s)) {
+            /* Not acknowledged yet, and the device has adopted an epoch
+             * that is neither ours nor the one it held when we attached:
+             * another host attached after us and won. Stop, as replaced. */
+            s->state |= ST_REPLACED;
+            return NCP_E_DETACHED;
+        }
         return NCP_E_PENDING;
     }
+    if (hb_behind(v.heartbeat, s->peer_heartbeat))
+        return NCP_E_TORN;             /* older copy of the device header */
     if (!(s->state & ST_ATTACHED)) {
         /* First acknowledgement. The device rebased its H2D tail on our
          * head, and we send nothing before this point, so they must match. */

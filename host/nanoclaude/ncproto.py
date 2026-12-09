@@ -17,7 +17,9 @@ Typical host cycle (docs/protocol.md section 9.2)::
     writer.flush()                             # every page of the host area
     while running:
         code = s.host_poll(read(addr, 512))
-        if code in FATAL_HOST_POLL:            # latched in s.fatal; writer refuses
+        if code in REPLACED:                   # E_DETACHED: another host owns it.
+            give_up_on_this_mailbox()          # Never re-attach to this (addr, nonce)
+        elif code in FATAL_HOST_POLL:          # latched in s.fatal; writer refuses
             rediscover()                       # new Session.host(), new HostWriter
         if code == E_TORN: continue            # write nothing this cycle
         frames, last = s.recv_all()
@@ -29,15 +31,28 @@ Typical host cycle (docs/protocol.md section 9.2)::
         try:
             writer.flush()
         except WriteRefused as e:
-            if e.permanent:                    # e.code set: this session is gone
-                rediscover()
+            if e.replaced:                     # e.code E_DETACHED: another host
+                give_up_on_this_mailbox()      # owns the mailbox; do NOT re-attach
+            elif e.permanent:                  # E_MAGIC/E_NONCE/E_VERSION/E_CORRUPT
+                rediscover()                   # new publication or new attach
             # else (e.code None): heartbeat not seen moving yet. Transient:
             # keep polling; the next flush() sends what is still pending.
+
+"Give up on this mailbox" means: stop writing to it and do not attach to the
+same (address, nonce) again; wait for a new publication (a new nonce) or for
+the operator. Re-attaching would take the device back from the host that
+replaced this one, and two daemons doing that would take it from each other
+for ever (docs/protocol.md section 9.2, step 2).
 
 Never write host sectors any other way: HostWriter does the fresh page 0
 read, the magic/version/nonce check, the epoch check, the heartbeat liveness
 check and the write ordering for every sector, and refuses for good once the
 session has failed. host_writes() is an unguarded helper, not a write path.
+
+Clocks: the liveness guard and the torn-frame budget default to
+``default_clock``, a clock that keeps counting while the computer sleeps
+(see select_clock()). Pass the same ``clock=`` to Session.host() and
+HostWriter when you use your own clock.
 """
 
 from __future__ import annotations
@@ -185,6 +200,11 @@ CODE_NAMES = {
 # host_poll results after which the host must stop writing to this mailbox.
 FATAL_HOST_POLL = frozenset({E_MAGIC, E_NONCE, E_VERSION, E_DETACHED, E_CORRUPT})
 
+# Results meaning that another host owns this mailbox now: stop writing and
+# never re-attach to the same (address, nonce) (docs/protocol.md section 9.2).
+# A subset of FATAL_HOST_POLL; also Session.replaced and WriteRefused.replaced.
+REPLACED = frozenset({E_DETACHED})
+
 # recv results after which the host must stop writing and re-attach. The
 # binding returns E_CORRUPT only once a frame position has stayed invalid for
 # TORN_RETRIES polls and TORN_MIN_MS (docs/protocol.md section 8).
@@ -208,11 +228,16 @@ class WriteRefused(Exception):
     """The write guard refused a host write. Nothing was written by the
     refused step.
 
-    - ``permanent`` True, ``code`` set: the session is over. ``code`` is
-      E_MAGIC, E_VERSION or E_NONCE (page 0 no longer shows this session),
-      E_DETACHED (the device acknowledged another host's epoch), or any code
-      the session latched from host_poll/recv (``Session.fatal``). Stop
-      writing to this address, rediscover and re-attach with a new Session.
+    - ``replaced`` True (``code`` E_DETACHED, also ``permanent``): the
+      device acknowledged another host's epoch, so another host owns this
+      mailbox. Stop writing and do NOT re-attach to the same address and
+      nonce: that would take the device back from the other host. Wait for
+      a new publication (new nonce) or for the operator.
+    - ``permanent`` True, ``replaced`` False: the session is over for another
+      reason. ``code`` is E_MAGIC, E_VERSION or E_NONCE (page 0 no longer
+      shows this session) or E_CORRUPT (latched from host_poll or recv,
+      ``Session.fatal``). Stop writing; rediscover, and attach again with a
+      new Session and a new epoch.
     - ``permanent`` False, ``code`` None: transient. The device heartbeat has
       not been seen moving within WRITE_LIVE_MS (app busy, hung or exited).
       Keep polling; a later flush() writes what is pending once it moves.
@@ -226,6 +251,11 @@ class WriteRefused(Exception):
     @property
     def permanent(self) -> bool:
         return self.code is not None
+
+    @property
+    def replaced(self) -> bool:
+        """Another host owns the mailbox: never re-attach to it (REPLACED)."""
+        return self.code in REPLACED
 
 
 @dataclass
@@ -500,37 +530,90 @@ def host_writes(previous: bytes | None, current: bytes) -> list[tuple[int, bytes
     return out
 
 
+# ---- Clocks -----------------------------------------------------------------
+
+def select_clock(platform: str | None = None, time_module=time):
+    """Pick the clock for the write guard and the torn budget.
+
+    Returns ``(name, fn)``. The clock must keep counting while the computer
+    sleeps: a guard read, a system sleep, then a write must not look like a
+    write right after the read. ``time.monotonic`` does not do that
+    everywhere (on macOS it is ``mach_absolute_time``, which stops during
+    sleep; on Linux it is CLOCK_MONOTONIC, which stops during suspend).
+
+    - macOS (``darwin``): ``CLOCK_MONOTONIC``, which macOS documents as
+      continuing to increment while the system is asleep (unlike
+      ``CLOCK_UPTIME_RAW``, the mach_absolute_time clock).
+    - Linux: ``CLOCK_BOOTTIME``, CLOCK_MONOTONIC plus the time spent in
+      suspend.
+    - Anything else, or if that clock id is missing: ``time.monotonic``.
+    """
+    platform = sys.platform if platform is None else platform
+    if platform == "darwin":
+        name = "CLOCK_MONOTONIC"
+    elif platform.startswith("linux"):
+        name = "CLOCK_BOOTTIME"
+    else:
+        name = None
+    clock_id = getattr(time_module, name, None) if name else None
+    gettime = getattr(time_module, "clock_gettime", None)
+    if clock_id is None or gettime is None:
+        return "time.monotonic", time_module.monotonic
+    try:
+        gettime(clock_id)
+    except OSError:
+        return "time.monotonic", time_module.monotonic
+    return name, lambda: gettime(clock_id)
+
+
+DEFAULT_CLOCK_NAME, default_clock = select_clock()
+
+
 # ---- Write guard ------------------------------------------------------------
 
 class LivenessGuard:
     """Decides whether the host may write now (docs/protocol.md section 9.2).
 
-    Feed it every page 0 read with observe(). A heartbeat change counts only
-    when it is seen between two reads at most ``live_ms`` apart, and it is
-    dated conservatively at the earlier read. Writing is allowed while the
-    last such change is at most ``live_ms`` old. A page 0 that no longer
-    shows this session (magic, version, nonce) refuses for good.
+    Feed it every page 0 read with observe(page0, issued_at, completed_at):
+    the clock just before the read was issued and just after it completed.
+    For two consecutive reads that show different heartbeats, the change
+    counts only if the later read's completion minus the earlier read's
+    issue time is at most ``live_ms``, and it is dated at the earlier read's
+    issue time. Writing is allowed while the last counted change is at most
+    ``live_ms`` old, checked against the clock immediately before each
+    write. A stalled read or a pause therefore never makes an old proof look
+    recent. A page 0 that no longer shows this session (magic, version,
+    nonce) refuses for good.
+
+    observe(page0) without timestamps still works, conservatively: the read
+    is taken to have completed now and to have been issued no earlier than
+    the previous observe() returned (the first read has no known issue time,
+    so it cannot date a change).
     """
 
-    def __init__(self, nonce: int, live_ms: int = WRITE_LIVE_MS, clock=time.monotonic):
+    def __init__(self, nonce: int, live_ms: int = WRITE_LIVE_MS, clock=None):
         self.nonce = nonce
         self.live_s = live_ms / 1000.0
-        self.clock = clock
+        self.clock = default_clock if clock is None else clock
         self.last_hb: int | None = None
-        self.last_t: float | None = None
+        self.last_t: float | None = None          # completion of the last read
+        self.last_issued: float | None = None     # issue time of the last read
         self.change_t: float | None = None
         self.refused: int | None = None
 
-    def observe(self, page0: bytes) -> int:
+    def observe(self, page0: bytes, issued_at: float | None = None,
+                completed_at: float | None = None) -> int:
         code, hb = write_ok(page0, self.nonce)
-        now = self.clock()
+        done = self.clock() if completed_at is None else completed_at
+        issued = self.last_t if issued_at is None else issued_at
         if code != OK:
             self.refused = code
             return code
         if (self.last_hb is not None and hb != self.last_hb
-                and now - self.last_t <= self.live_s):
-            self.change_t = self.last_t
-        self.last_hb, self.last_t = hb, now
+                and self.last_issued is not None
+                and done - self.last_issued <= self.live_s):
+            self.change_t = self.last_issued
+        self.last_hb, self.last_t, self.last_issued = hb, done, issued
         return code
 
     def live(self) -> bool:
@@ -561,13 +644,19 @@ class HostWriter:
 
     Once the session has failed (``session.fatal`` set by host_poll, recv
     or the epoch check), every flush() raises a permanent WriteRefused
-    before reading or writing anything. Re-attaching means a new
-    Session.host() and a new HostWriter.
+    before reading or writing anything. If it was replaced (E_DETACHED,
+    ``WriteRefused.replaced``) the host must not attach to this mailbox
+    again; otherwise re-attaching means a new Session.host() and a new
+    HostWriter.
+
+    Each guard read is bracketed by ``clock`` (default: default_clock) and
+    fed to the LivenessGuard with its issue and completion times.
     """
 
     def __init__(self, session: "Session", read_page0, write_sector, *,
                  guard: LivenessGuard | None = None, wait_ms: int = 2 * WRITE_LIVE_MS,
-                 step_ms: int = 5, clock=time.monotonic, sleep=time.sleep):
+                 step_ms: int = 5, clock=None, sleep=time.sleep):
+        clock = default_clock if clock is None else clock
         self.session = session
         self.read_page0 = read_page0
         self.write_sector = write_sector
@@ -584,8 +673,10 @@ class HostWriter:
             raise WriteRefused(f"session failed: {CODE_NAMES.get(code, code)}", code)
 
     def _observe(self) -> None:
+        issued = self.clock()
         page0 = self.read_page0()
-        self.guard.observe(page0)
+        done = self.clock()
+        self.guard.observe(page0, issued_at=issued, completed_at=done)
         self.session._check_replaced(page0)
 
     def _guarded_read(self) -> None:
@@ -615,6 +706,10 @@ class HostWriter:
         n = 0
         for i, block in self.pending():
             self._guarded_read()
+            # Re-check against the clock right before the write, so nothing
+            # between the guard read and the write can stretch the window.
+            self._refuse_if_failed()
+            self.guard.check()
             self.write_sector(HOST_AREA_OFF + i * PAGE_SIZE, block)
             self.known[i] = block
             n += 1
@@ -647,8 +742,9 @@ class Session:
         #: write guard's epoch check), or None while it is usable. Latched:
         #: host_poll and recv return it, and HostWriter.flush() refuses.
         self.fatal: int | None = None
+        self._attach_dev_epoch: int | None = None
         #: Clock for the host's torn-frame time budget (TORN_MIN_MS).
-        self.clock = time.monotonic
+        self.clock = default_clock
 
     @classmethod
     def device(cls, nonce: int, caps: int = 0, buffer=None) -> "Session":
@@ -665,16 +761,20 @@ class Session:
         """Attach to a device page just read from the iPod, then write the
         whole host area with HostWriter.flush(). ``epoch`` None (the
         default) picks a fresh one with new_epoch(); pass one only in tests.
-        ``clock`` (default time.monotonic) times the torn-frame budget."""
+        ``clock`` times the torn-frame budget (default: default_clock, which
+        keeps counting through system sleep). A daemon that drives its own
+        clock (virtual time in tests, for example) should pass the same
+        clock here and to HostWriter."""
         s = cls()
         s.load_page0(page0)
+        dev_epoch = int.from_bytes(bytes(page0[HDR_EPOCH:HDR_EPOCH + 4]), "little")
         if epoch is None:
-            dev_epoch = int.from_bytes(bytes(page0[HDR_EPOCH:HDR_EPOCH + 4]), "little")
             epoch = new_epoch(exclude=dev_epoch)
         r = s._lib.ncp_host_attach(s._s, s._mbp, nonce, epoch, caps)
         if r != OK:
             raise NcprotoError(r, "host_attach")
         s._host = True
+        s._attach_dev_epoch = dev_epoch
         if clock is not None:
             s.clock = clock
         return s
@@ -737,15 +837,26 @@ class Session:
             self._acked = True
         return r
 
+    @property
+    def replaced(self) -> bool:
+        """Host: another host owns this mailbox now (``fatal`` in REPLACED).
+        Never attach to the same address and nonce again."""
+        return self.fatal in REPLACED
+
     def _check_replaced(self, page0: bytes) -> None:
-        """Write guard, epoch part: after the device acknowledged our epoch,
-        a valid device header with another epoch means we were replaced."""
-        if not self._host or not self._acked or self.fatal is not None:
+        """Write guard, epoch part. A device header that validates and shows
+        an epoch other than ours means we were replaced: after the device
+        acknowledged us, any other epoch; before (pending), any epoch other
+        than the one the device held when we attached."""
+        if not self._host or self.fatal is not None:
             return
         i = self.info()
         if mailbox_check(page0, i.nonce) != OK:
             return                              # torn or gone: the guard decides
-        if int.from_bytes(bytes(page0[HDR_EPOCH:HDR_EPOCH + 4]), "little") != i.epoch:
+        shown = int.from_bytes(bytes(page0[HDR_EPOCH:HDR_EPOCH + 4]), "little")
+        if shown == i.epoch:
+            return
+        if self._acked or shown != self._attach_dev_epoch:
             self.fatal = E_DETACHED
 
     # -- both roles

@@ -9,6 +9,12 @@ with the same value, and nothing that is not in the header.
 - `#define` is the only way the header may declare a constant: outside
   comments and preprocessor lines, any `enum`, any `const` declaration of
   an `NCP_` name and any `NCP_name =` fails the check (issue #18).
+- The compiler has the last word: `cc -std=c99 -E -dM ncproto.h` must
+  define exactly the same NCP_ macros with the same values as the text
+  shows, so a constant hidden by a digraph (`%:define`), a trigraph, an
+  `#undef` and redefinition or a comment inside a directive fails the
+  check. `%:`, `??=` and `#undef` are also rejected outright. The compiler
+  is `$CC`, or `cc`.
 - The constants table in section 18 must list exactly those names, with
   the same values.
 - Every place in the prose that states a value as "`NCP_NAME` = value"
@@ -17,7 +23,9 @@ with the same value, and nothing that is not in the header.
 Usage: check_doc.py ncproto.h protocol.md
 """
 
+import os
 import re
+import subprocess
 import sys
 
 DEFINE = re.compile(r"^\s*#\s*define\s+(NCP_\w+)\b(.*)$")
@@ -90,6 +98,57 @@ def header_non_defines(path, errors):
             errors.append(f"{path}:{lineno}: {what.format(name)}")
 
 
+def preprocessor_forms(path, errors):
+    """Reject directive spellings the text parser would not read."""
+    with open(path, encoding="utf-8") as f:
+        raw = f.read()
+    for lineno, line in enumerate(strip_comments_keep_lines(raw).split("\n"), 1):
+        if "%:" in line or "??=" in line:
+            errors.append(f"{path}:{lineno}: digraph or trigraph directive: {line.strip()!r}")
+        if re.match(r"\s*#\s*undef\b", line):
+            errors.append(f"{path}:{lineno}: #undef is not allowed: {line.strip()!r}")
+    for lineno, line in enumerate(raw.split("\n"), 1):
+        if re.match(r"\s*#\s*/\*", line):
+            errors.append(f"{path}:{lineno}: comment inside a directive: {line.strip()!r}")
+
+
+def compiler_constants(path, errors):
+    """NCP_ macros as the compiler sees them after the whole header."""
+    cc = os.environ.get("CC") or "cc"
+    try:
+        out = subprocess.run([cc, "-std=c99", "-E", "-dM", "-x", "c", path],
+                             check=True, capture_output=True, text=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        errors.append(f"cannot run {cc} -E -dM on {path}: {e}")
+        return None
+    macros = {}
+    for line in out.splitlines():
+        m = re.match(r"#define (NCP_\w+)(\(.*?\))?\s*(.*)$", line)
+        if m:
+            macros[m.group(1)] = (m.group(2), m.group(3).strip())
+    return macros
+
+
+def compare_with_compiler(path, text_consts, errors):
+    macros = compiler_constants(path, errors)
+    if macros is None:
+        return
+    for name in sorted(set(macros) - set(text_consts)):
+        errors.append(f"{name}: the compiler defines it, but not as a plain #define line "
+                      f"this check can read")
+    for name in sorted(set(text_consts) - set(macros)):
+        errors.append(f"{name}: written in the header but not defined for the compiler")
+    for name in sorted(set(macros) & set(text_consts)):
+        params, body = macros[name]
+        try:
+            value = None if params else parse_int(body)
+        except ValueError:
+            value = None
+        if value != text_consts[name]:
+            errors.append(f"{name}: the compiler sees {body!r}, the header text says "
+                          f"{text_consts[name]}")
+
+
 def doc_constants(path, errors):
     out = {}
     with open(path, encoding="utf-8") as f:
@@ -118,6 +177,8 @@ def main(argv):
     errors = []
     hdr = header_constants(argv[1], errors)
     header_non_defines(argv[1], errors)
+    preprocessor_forms(argv[1], errors)
+    compare_with_compiler(argv[1], hdr, errors)
     doc, prose = doc_constants(argv[2], errors)
     for name in sorted(set(hdr) - set(doc)):
         errors.append(f"{name} = {hdr[name]} is in ncproto.h but not in the doc table")
