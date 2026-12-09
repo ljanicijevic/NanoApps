@@ -136,6 +136,7 @@ extern "C" {
 #define NCP_PEER_TIMEOUT_MS    5000   /* user-interface "peer offline" only, never a write window */
 #define NCP_PING_INTERVAL_MS   10000
 #define NCP_TORN_RETRIES       32     /* polls a frame may stay invalid before NCP_E_CORRUPT */
+#define NCP_TORN_MIN_MS        500    /* host: ...and also this long, timed by the caller */
 #define NCP_RETIRED_EPOCHS     4      /* abandoned host epochs the device refuses to re-adopt */
 #define NCP_PROMPT_MAX         4096
 
@@ -265,9 +266,13 @@ int      ncp_mailbox_check(const uint8_t *page0, uint32_t nonce);
  * this protocol version and this nonce (all constant for a session, so no
  * checksum is needed); NCP_E_MAGIC, NCP_E_VERSION or NCP_E_NONCE otherwise.
  * *heartbeat (optional) receives the heartbeat field as read, valid or not.
- * Part 2 is the caller's: it may write only if it has seen that heartbeat
- * change within NCP_WRITE_LIVE_MS (docs/protocol.md section 9.2). The
- * Python binding's HostWriter does both. */
+ * Part 2 is the caller's, since the library has no clock: time each page 0
+ * read (issue and completion) on a clock that counts through system sleep;
+ * a heartbeat change between two consecutive reads counts only if the later
+ * read completed within NCP_WRITE_LIVE_MS of the earlier read's issue, and
+ * is dated at that issue time; write only while the last counted change is
+ * at most NCP_WRITE_LIVE_MS old, checked right before each sector write
+ * (docs/protocol.md section 9.2). The Python binding's HostWriter does both. */
 int      ncp_host_write_ok(const uint8_t *page0, uint32_t nonce, uint32_t *heartbeat);
 
 /* ---- Session: device role ------------------------------------------------ */
@@ -278,9 +283,13 @@ int      ncp_host_write_ok(const uint8_t *page0, uint32_t nonce, uint32_t *heart
 int      ncp_dev_init(ncp_session *s, uint8_t *mb, uint32_t nonce, uint32_t caps);
 
 /* Read and validate the host header. NCP_NEW_PEER: a new host epoch was
- * adopted (send HELLO). NCP_E_DETACHED: no valid host for this nonce, or the
- * header carries an epoch this device already abandoned (state unchanged).
- * NCP_E_TORN: header did not validate; state unchanged. */
+ * adopted (send HELLO). NCP_OK: the held session continues, including when
+ * the epoch it holds comes back after NCP_E_DETACHED (resumed unchanged: no
+ * rebase, no sequence restart, the epoch is not retired). NCP_E_DETACHED: no
+ * valid host for this nonce, or the header carries an epoch this device
+ * already abandoned (state unchanged). NCP_E_TORN: header did not validate;
+ * state unchanged, also for an older copy of the held host header
+ * (heartbeat behind). NCP_E_CORRUPT: impossible indices, or epoch 0. */
 int      ncp_dev_poll(ncp_session *s);
 
 /* If page 0 still carries this session's nonce: clear the magic, then zero
@@ -300,9 +309,17 @@ int      ncp_host_attach(ncp_session *s, uint8_t *mb, uint32_t nonce,
 /* Call after copying a fresh device read into page 0 of the image. Returns
  * NCP_OK or NCP_NEW_PEER (first acknowledgement), NCP_E_PENDING (keep
  * committing, no frames yet; give up after NCP_ATTACH_TIMEOUT_MS),
- * NCP_E_TORN (do not write this cycle), or a fatal NCP_E_MAGIC /
+ * NCP_E_TORN (do not write this cycle; also for an older copy of the device
+ * header, recognised by its heartbeat), or a fatal NCP_E_MAGIC /
  * NCP_E_NONCE / NCP_E_VERSION / NCP_E_DETACHED / NCP_E_CORRUPT (stop
- * writing). Every write is still subject to the write guard (section 9.2). */
+ * writing). NCP_E_DETACHED is final: later polls never return NCP_OK,
+ * NCP_NEW_PEER or NCP_E_PENDING again (NCP_E_DETACHED, or a fatal code
+ * checked earlier such as NCP_E_MAGIC), and recv and send return
+ * NCP_E_DETACHED. A host that is not acknowledged yet also gets
+ * NCP_E_DETACHED when the device adopts an epoch that is neither its own nor
+ * the one the device held at attach (another host won). NCP_E_DETACHED
+ * means another host owns the mailbox: do not attach to it again. Every write is still subject to the write
+ * guard (section 9.2). */
 int      ncp_host_poll(ncp_session *s);
 
 /* ---- Session: both roles ------------------------------------------------- */
@@ -315,7 +332,7 @@ int      ncp_send(ncp_session *s, ncp_frame *f);
  * NCP_OK: frame delivered. NCP_E_EMPTY: nothing new.
  * NCP_E_TORN: frame not valid yet (checksum, session or sequence number),
  * not consumed; retry next poll. NCP_E_CORRUPT: still not valid after
- * NCP_TORN_RETRIES polls.
+ * NCP_TORN_RETRIES polls (the host also waits NCP_TORN_MIN_MS, section 8).
  * NCP_E_TYPE / NCP_E_DIR / NCP_E_FLAGS / NCP_E_UTF8 / NCP_E_PROTO /
  * NCP_E_UNSUPPORTED / NCP_E_VERSION: frame consumed and rejected; f holds
  * its header; answer with ERROR. */
