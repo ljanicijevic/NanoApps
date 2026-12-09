@@ -130,6 +130,17 @@ class GuardTests(unittest.TestCase):
             self.mb.write_page1(nb.page1_payload(1))
         self.assertEqual(self.writes(), [])
 
+    def test_refuses_nonce_that_differs_only_in_one_upper_byte(self):
+        # A guard comparing only the low byte (or low half) would pass these.
+        for flip in (0x00000100, 0x00010000, 0x01000000, 0x80000000):
+            with self.subTest(flip=hex(flip)):
+                tr = make_device()
+                mb = nb.Mailbox.discover(tr, clock=Clock(), sleep=lambda s: None)
+                tr.put_word(BLOCK + 4, NONCE ^ flip)
+                with self.assertRaises(nb.GuardError):
+                    mb.write_page1(nb.page1_payload(1))
+                self.assertNotIn("W", [op for op, _ in tr.log])
+
     def test_refuses_when_heartbeat_stops(self):
         self.mb.write_page1(nb.page1_payload(1))
         self.tr.tick_heartbeat = False             # app torn down, block not yet freed
@@ -146,6 +157,23 @@ class GuardTests(unittest.TestCase):
         self.tr.read = boom
         with self.assertRaises(nb.GuardError):
             self.mb.write_page1(nb.page1_payload(1))
+        self.assertEqual(self.writes(), [])
+
+    def test_failed_page0_read_latches(self):
+        # After one failed read the mailbox stays refused, even once reads
+        # work again and page 0 looks perfect.
+        real = self.tr.read
+
+        def boom(addr):
+            raise nb.LinkError("usb gone")
+        self.tr.read = boom
+        with self.assertRaises(nb.GuardError):
+            self.mb.write_page1(nb.page1_payload(1))
+        self.tr.read = real
+        self.assertEqual(nb.parse_page0(real(BLOCK)[0])["magic"], nb.NCLK_MAGIC)
+        with self.assertRaises(nb.GuardError):
+            self.mb.write_page1(nb.page1_payload(2))
+        self.assertIn("page 0 read failed", self.mb.refused)
         self.assertEqual(self.writes(), [])
 
     def test_rejects_partial_sector(self):
