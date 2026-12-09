@@ -161,9 +161,16 @@ def cmd_check(args) -> int:
         c.ok(why1 is not None and "nonce" in why1, f"write with wrong nonce refused: {why1}")
         c.ok(why2 is not None and "latched" in why2, f"next write refused by the latch: {why2}")
         after = snapshot(tr, addr)
-        changed = sorted(k for k in before if before[k] != after[k])
-        c.ok(not changed, "pages 1-7 and both neighbouring sectors unchanged across the "
+        # The sector after page 7 is live OS heap and may change by itself
+        # (seen on the device, 9 Dec): recorded, not a stop. The sector
+        # before page 0 is 8 bytes of heap plus our own alignment padding.
+        changed = sorted(k for k in before if before[k] != after[k] and k != "after_page7")
+        c.ok(not changed, "pages 1-7 and the sector before page 0 unchanged across the "
              f"refusal checks{'' if not changed else ': CHANGED ' + ', '.join(changed)}")
+        if "after_page7" in before:
+            same = before["after_page7"] == after["after_page7"]
+            print(f"INFO  sector after page 7 (OS heap, not a stop): "
+                  f"{'unchanged' if same else 'changed by itself'}")
         if args.out:
             Path(args.out).write_text(json.dumps({
                 "address": addr, "nonce": nonce, "when": time.time(),
@@ -188,8 +195,12 @@ def cmd_compare(args) -> int:
     try:
         for name, a in neighbours(addr).items():
             now = tr.read_sector(a).hex()
-            c.ok(now == snap["neighbours"].get(name),
-                 f"{name} sector {a:#x} unchanged since the snapshot")
+            same = now == snap["neighbours"].get(name)
+            if name == "after_page7":     # live OS heap: recorded only
+                print(f"INFO  {name} sector {a:#x} (OS heap, not a stop): "
+                      f"{'unchanged' if same else 'changed'} since the snapshot")
+            else:
+                c.ok(same, f"{name} sector {a:#x} unchanged since the snapshot")
         p7 = tr.read_sector(addr + 7 * SECTOR)
         magic = struct.unpack_from("<I", p7, n.HOST_HDR_OFF - 7 * SECTOR)[0]
         print(f"INFO  page 7 host header magic {magic:#010x} "

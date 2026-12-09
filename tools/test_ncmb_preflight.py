@@ -92,11 +92,17 @@ class PreflightTest(unittest.TestCase):
             rc, out, _ = self.run_preflight(["check", "--out", snap])
             self.assertEqual(rc, 0, out)
             data = json.loads(Path(snap).read_text())
-            data["neighbours"]["after_page7"] = "ff" * 512
+            data["neighbours"]["after_page7"] = "ff" * 512     # OS heap: info only
+            Path(snap).write_text(json.dumps(data))
+            rc, out, _ = self.run_preflight(["compare", snap])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("after_page7 sector", out)
+            self.assertIn("changed since the snapshot", out)
+            data["neighbours"]["before_page0"] = "ff" * 512
             Path(snap).write_text(json.dumps(data))
             rc, out, _ = self.run_preflight(["compare", snap])
             self.assertEqual(rc, 1)
-            self.assertIn("FAIL  after_page7", out)
+            self.assertIn("FAIL  before_page0", out)
 
 
 if __name__ == "__main__":

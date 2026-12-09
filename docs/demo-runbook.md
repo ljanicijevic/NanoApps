@@ -63,7 +63,9 @@ mode), and no app is open. If it is not mounted: `run dl --timeout 120 -- ./star
 run dl --timeout 120 -- ./start trace 256 > "$RUN/a01-trace-before.txt"
 ```
 Expect `HBTR idx=... count=...` and the last lines of the previous session.
-Note `count`: the app's entries come after it.
+Note `count`: the app's entries come after it. `./start trace` leaves the iPod
+in Connected mode without a mounted volume, so remount before installing:
+`run dl --timeout 120 -- ./start remount`.
 
 **A2. Build and check the image.**
 ```sh
@@ -82,7 +84,7 @@ run dl --timeout 400 -- env NC_TRANSPORT=usb ./start install claude --launch > "
 Expect `Auto-launch armed (one-shot): hb.claude` and exit 0. The install
 ejects; the Home Screen refreshes and launches the app.
 
-**A4. Wait for the launch.** About 10 to 15 s. Look at the iPod: the
+**A4. Wait for the launch.** About 10 s after the install returns; allow 20 s. Look at the iPod: the
 NanoClaude screen with the status line **"Waiting for host"**. Do not trace.
 
 **A5. Step zero: read-only and refusal checks** (no daemon has run yet).
@@ -132,9 +134,10 @@ Exit 124 (timeout) or 3 (link lost): STOP. Exit 1: read the log for `ERROR`/`dev
 run dl --timeout 60 -- python3 tools/ncmb_preflight.py compare "$RUN/a05-snapshot.json" | tee "$RUN/a07-compare.txt"
 ```
 Expect both sectors unchanged and `page 7 host header magic 0x5348434e (NCHS ...)`.
-A changed neighbour is a STOP-and-investigate: the sector after page 7 may be
-another heap allocation the OS changed on its own, but that has to be shown,
-not assumed (the helper itself cannot write outside pages 1 to 7).
+The sector after page 7 is live OS heap and changes by itself (21 bytes
+changed between two launches on 9 Dec, with no host at all): it is recorded,
+not a stop. A change in the sector before page 0 (8 bytes of heap plus the
+app's own alignment padding, seen stable) is a STOP.
 
 **A8. Claude, injected.** One short prompt.
 ```sh
