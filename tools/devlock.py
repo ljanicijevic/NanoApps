@@ -54,10 +54,11 @@ def lock_path():
     return os.environ.get("NANOAPPS_DEVICE_LOCK", DEFAULT_LOCK)
 
 
-def acquire(path, wait=None):
-    """Open and flock `path`. Returns the open file (keep it alive) or None on
-    a --wait timeout. Raises OSError for a symlink, a non-regular file, a file
-    with more than one link, or a file owned by another user."""
+def acquire(path, wait=None, cancel=None):
+    """Open and flock `path`. Returns the open file (keep it alive), or None on
+    a --wait timeout or when `cancel()` turns true while waiting. Raises
+    OSError for a symlink, a non-regular file, a file with more than one link,
+    or a file owned by another user."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     st = os.fstat(fd)
     why = None
@@ -77,10 +78,11 @@ def acquire(path, wait=None):
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
         except BlockingIOError:
-            if deadline is not None and time.monotonic() >= deadline:
+            if (deadline is not None and time.monotonic() >= deadline) or \
+                    (cancel is not None and cancel()):
                 f.close()
                 return None
-            time.sleep(0.2)
+            time.sleep(0.1)
     note(f, f"devlock {os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S')}")
     return f
 
