@@ -19,7 +19,7 @@
  * The app keeps no history beyond the transcript buffer and allocates nothing
  * per message: the transcript, prompt and status text live in static buffers
  * and are handed to LVGL with lv_label_set_text_static. The transport behind
- * transport.h is picked at build time (NC_TRANSPORT, default echo).
+ * transport.h is picked at build time (NC_TRANSPORT, default usb).
  *
  * Exit: the resident has no quit callback for LVGL apps, but it calls
  * hb_shared->prepare_unload before it unloads the app: always before the next
@@ -39,7 +39,7 @@
 #include "transport.h"
 
 #ifndef NC_TRANSPORT_IMPL
-#define NC_TRANSPORT_IMPL nc_transport_echo
+#define NC_TRANSPORT_IMPL nc_transport_usb
 #endif
 extern const nc_transport NC_TRANSPORT_IMPL;
 
@@ -331,7 +331,8 @@ static int claude_prepare_unload(void)
     }
     /* Everything else the app holds is static (.bss) or in LVGL's pool, which
      * lives in the app image's own .bss. Deleting the widgets returns the pool
-     * to empty; there is no hb_os_alloc block to free. */
+     * to empty. The USB transport's mailbox block (hb_os_alloc) is kept on
+     * purpose, never freed while the iPod stays booted (transport_usb.c). */
     lv_obj_clean(lv_screen_active());
     s_status = s_view = s_text = s_ta = s_send = s_cancel = s_strip = 0;
     hb_trace_log("NCEXIT  ", 0, 0);

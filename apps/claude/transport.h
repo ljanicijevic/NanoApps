@@ -1,7 +1,7 @@
 /*
  * transport.h - the link between the chat UI (claude.c) and whatever carries
- * prompts to the host: transport_echo.c here, transport_usb.c in #7, a
- * Bluetooth transport in Phase 2.
+ * prompts to the host: transport_echo.c (no link), transport_usb.c (the
+ * USB mailbox, #7), a Bluetooth transport in Phase 2.
  *
  * The two structs below are the shared contract from issue #6. Do not change
  * their shape; add new behaviour behind the existing members instead.
@@ -25,8 +25,12 @@
  *     reply open, is shown in the transcript.
  *   - on_inject() and on_screenshot() are debug hooks (DEBUG_INJECT and the
  *     screenshot frame in the protocol; the echo transport's NC_SELFTEST).
- *   - shutdown() is called once before the app exits. After it returns the
- *     transport must not call any callback and must hold no memory.
+ *   - shutdown() is called before the app exits (from prepare_unload, which
+ *     may run long after the frame loop stopped, and may be called again).
+ *     It must be idempotent. After it returns the transport must not call
+ *     any callback and must hold no memory, with one deliberate exception:
+ *     the USB transport's mailbox block is kept, never freed, for the rest
+ *     of the boot (docs/protocol.md section 2).
  *   - Strings passed to callbacks are borrowed for the call only.
  */
 #ifndef NC_TRANSPORT_H
@@ -61,8 +65,9 @@ typedef struct {
 #define NC_END_OK 0
 
 /* Transport implementations. The Makefile compiles exactly one of them,
- * chosen with NC_TRANSPORT=<name> (default echo), and passes
+ * chosen with NC_TRANSPORT=<name> (default usb), and passes
  * -DNC_TRANSPORT_IMPL=nc_transport_<name> to claude.c. */
 extern const nc_transport nc_transport_echo;
+extern const nc_transport nc_transport_usb;
 
 #endif /* NC_TRANSPORT_H */

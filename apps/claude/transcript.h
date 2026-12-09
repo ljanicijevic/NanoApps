@@ -12,7 +12,11 @@
  * Roles are shown as plain-text markers, so one label is enough:
  *
  *     > what the user sent          (user turn: "> " prefix, blank line before)
- *     the reply, as it streams      (reply: no prefix)
+ *
+ *     the reply, as it streams      (reply: no prefix, blank line before it
+ *                                    when it follows a user turn, so a prompt
+ *                                    that wraps onto several lines stays
+ *                                    apart from the reply below it)
  *     [cancelled]                   (note: on its own line)
  *
  * Input is sanitised: '\t' becomes a space, '\r' and other control bytes are
@@ -43,12 +47,14 @@ typedef struct {
     uint8_t  pend[4];         /* first bytes of an incomplete character      */
     uint8_t  pend_len;        /* bytes held in pend                          */
     uint8_t  pend_need;       /* total length of that character, 0 if none   */
+    uint8_t  role;            /* role of the current entry, 0 if none        */
 } nc_transcript;
 
 void nc_transcript_init(nc_transcript *t);
 
 /* Start a new entry. USER adds a blank line (unless the transcript is empty)
- * and the "> " prefix; REPLY and NOTE start on a fresh line. Discards any
+ * and the "> " prefix; REPLY starts after a blank line when it follows a
+ * USER entry, otherwise on a fresh line, as NOTE does. Discards any
  * incomplete character left over from the previous entry. */
 void nc_transcript_begin(nc_transcript *t, nc_role role);
 
