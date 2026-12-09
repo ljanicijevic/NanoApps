@@ -445,7 +445,7 @@ static int peer_moves_ok(const ncp_session *s, uint32_t head, uint32_t tail)
 /* A CRC-valid header whose heartbeat is behind the last one accepted is an
  * older copy of the peer header (a stale read), never a new state: the
  * owner increments the heartbeat on every commit. */
-static int hb_behind(uint32_t hb, uint32_t last)
+static int heartbeat_behind(uint32_t hb, uint32_t last)
 {
     return ((hb - last) & 0x80000000u) != 0;
 }
@@ -521,7 +521,7 @@ int ncp_dev_poll(ncp_session *s)
         return NCP_E_CORRUPT;
     if (epoch_retired(s, v.epoch))
         return NCP_E_DETACHED;         /* a replaced host wrote once more: ignore it */
-    if (v.epoch == s->epoch && hb_behind(v.heartbeat, s->peer_heartbeat))
+    if (v.epoch == s->epoch && heartbeat_behind(v.heartbeat, s->peer_heartbeat))
         /* An older copy of the header we hold: keep the previous view. */
         return (s->state & ST_ATTACHED) ? NCP_E_TORN : NCP_E_DETACHED;
 
@@ -653,7 +653,7 @@ int ncp_host_poll(ncp_session *s)
         }
         return NCP_E_PENDING;
     }
-    if (hb_behind(v.heartbeat, s->peer_heartbeat))
+    if (heartbeat_behind(v.heartbeat, s->peer_heartbeat))
         return NCP_E_TORN;             /* older copy of the device header */
     if (!(s->state & ST_ATTACHED)) {
         /* First acknowledgement. The device rebased its H2D tail on our
