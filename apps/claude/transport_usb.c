@@ -144,6 +144,12 @@ static bool usb_init(const nc_transport_cb *cb, void *ui)
         return false;
     s_up = true;
     hb_lv_set_frame_cb(usb_frame);
+    /* The host writes only while it sees the heartbeat move, and the frame
+     * loop stops when the screen goes off (measured on the device: about
+     * 90 s after launch with no touch). Keep the panel lit, as apps/nclink
+     * does. No explicit release: shutdown runs from prepare_unload, and the
+     * SDK releases the lock when the app's arena is freed on switch. */
+    hb_wake_lock(true);
     return true;
 }
 
