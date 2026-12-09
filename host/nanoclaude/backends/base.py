@@ -12,6 +12,11 @@ Contract:
   exception type escapes.
 - ``cancel()`` may be called from any thread, also between ``stream()`` and
   the first ``next()``; the generator then ends promptly without raising.
+  Every ``stream()`` call has its own cancel token: ``cancel()`` acts on the
+  reply in progress (or, if none is running, on the newest reply not yet
+  started), never on a reply created after it. A new ``stream()`` made
+  while an older reply still holds the backend raises ``BackendError`` when
+  iterated; once the older generator is drained or closed it runs normally.
 - ``reset()`` forgets the conversation. If a reply is in progress it is
   cancelled first.
 - ``timeout`` (seconds, default None): a reply that has not finished in that
@@ -80,28 +85,38 @@ class Backend:
         self.sanitize = sanitize
         self.allowed = allowed
         self.timeout = timeout
-        self._cancelled = threading.Event()
-        self._lock = threading.Lock()
-        self._timed_out = False
+        self._lock = threading.Lock()       # one reply at a time
+        self._tok_lock = threading.Lock()   # guards _active / _pending
+        self._active = None    # _Reply of the reply that holds _lock
+        self._pending = None   # _Reply of the newest stream() not yet started
 
     # -- public interface -------------------------------------------------
 
     def stream(self, prompt):
         """Yield reply text chunks (str) for this prompt. The backend keeps
-        the conversation history. Raises BackendError while iterated."""
-        if not self._lock.locked():
-            # Clear here, not on the first next(), so that a cancel() sent
-            # before the consumer starts reading is not lost.
-            self._cancelled.clear()
-        return self._run(prompt)
+        the conversation history. Raises BackendError while iterated.
+
+        Each call gets its own cancel token, so a cancel() aimed at an
+        earlier reply never silences this one."""
+        reply = _Reply()
+        with self._tok_lock:
+            self._pending = reply
+        return self._run(prompt, reply)
 
     def cancel(self):
-        """Stop the reply in progress; stream() then ends promptly."""
-        self._cancelled.set()
-        try:
-            self._cancel()
-        except Exception:
-            pass
+        """Stop the reply in progress; stream() then ends promptly. With no
+        reply in progress, cancel the newest stream() not yet started."""
+        with self._tok_lock:
+            running = self._active is not None
+            target = self._active or self._pending
+            if target is not None:
+                target.cancelled.set()
+            if running:
+                # under _tok_lock, so the reply cannot change underneath us
+                try:
+                    self._cancel()
+                except Exception:
+                    pass
 
     def reset(self):
         """Forget the conversation (a new device session started). A reply
@@ -116,7 +131,10 @@ class Backend:
 
     @property
     def cancelled(self):
-        return self._cancelled.is_set()
+        """Whether the reply in progress has been cancelled (for
+        subclasses' _stream)."""
+        active = self._active
+        return active is not None and active.cancelled.is_set()
 
     # -- for subclasses ---------------------------------------------------
 
@@ -131,24 +149,33 @@ class Backend:
 
     # -- internals --------------------------------------------------------
 
-    def _on_timeout(self):
-        self._timed_out = True
-        self.cancel()
+    def _on_timeout(self, reply):
+        reply.timed_out = True
+        with self._tok_lock:
+            reply.cancelled.set()
+            if self._active is reply:
+                try:
+                    self._cancel()
+                except Exception:
+                    pass
 
-    def _run(self, prompt):
+    def _run(self, prompt, reply):
         if not isinstance(prompt, str):
             raise BackendError("The prompt must be text.")
         if not prompt.strip():
             raise BackendError("The prompt is empty.")
         if not self._lock.acquire(blocking=False):
             raise BackendError("A reply is already in progress.")
+        with self._tok_lock:
+            self._active = reply
+            if self._pending is reply:
+                self._pending = None
         timer = None
         try:
-            if self._cancelled.is_set():
+            if reply.cancelled.is_set():
                 return
-            self._timed_out = False
             if self.timeout:
-                timer = threading.Timer(self.timeout, self._on_timeout)
+                timer = threading.Timer(self.timeout, self._on_timeout, args=(reply,))
                 timer.daemon = True
                 timer.start()
             raw = self._stream(prompt)
@@ -158,7 +185,7 @@ class Backend:
                     out = s.feed(chunk) if s else chunk
                     if out:
                         yield out
-                if s and not self._cancelled.is_set():
+                if s and not reply.cancelled.is_set():
                     out = s.flush()
                     if out:
                         yield out
@@ -169,9 +196,21 @@ class Backend:
                     self.name, _scrub("%s: %s" % (type(exc).__name__, exc)))) from None
             finally:
                 raw.close()
-            if self._timed_out:
+            if reply.timed_out:
                 raise BackendError("No complete reply within %g s; stopped." % self.timeout)
         finally:
             if timer is not None:
                 timer.cancel()
+            with self._tok_lock:
+                self._active = None
             self._lock.release()
+
+
+class _Reply:
+    """Per-reply cancel token."""
+
+    __slots__ = ("cancelled", "timed_out")
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.timed_out = False

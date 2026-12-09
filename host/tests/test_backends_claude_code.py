@@ -159,6 +159,12 @@ class FakeClaudeCase(unittest.TestCase):
             f.write(FAKE_CLAUDE.replace("@PYTHON@", sys.executable))
         os.chmod(self.claude, 0o755)
         self.set_mode()
+        self.procs = []  # every Popen the backend started, captured below
+
+    def popen(self, *args, **kwargs):
+        proc = subprocess.Popen(*args, **kwargs)
+        self.procs.append(proc)
+        return proc
 
     def set_mode(self, **mode):
         with open(os.path.join(self.dir, "mode.json"), "w") as f:
@@ -173,17 +179,29 @@ class FakeClaudeCase(unittest.TestCase):
 
     def backend(self, **kw):
         kw.setdefault("kill_grace", 0.5)
+        kw.setdefault("popen", self.popen)
         b = ClaudeCodeBackend(claude_path=self.claude, **kw)
         self.addCleanup(b.close)
         return b
 
-    def wait_dead(self, pid, seconds=5):
+    # Bounds below are generous on purpose: the suite must pass on a loaded
+    # machine (12 copies in parallel), where starting the fake `claude`
+    # alone can take seconds. A broken cancel or timeout would still fail,
+    # because the fake sleeps far longer than any bound.
+
+    def wait_dead(self, proc_or_pid, seconds=30):
+        """True once the process has exited. Takes a captured Popen (its
+        exit status, independent of reaping) or a pid."""
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return True
+            if isinstance(proc_or_pid, subprocess.Popen):
+                if proc_or_pid.poll() is not None:
+                    return True
+            else:
+                try:
+                    os.kill(proc_or_pid, 0)
+                except ProcessLookupError:
+                    return True
             time.sleep(0.05)
         return False
 
@@ -449,13 +467,13 @@ class TestStreaming(FakeClaudeCase):
         t0 = time.monotonic()
         first = next(gen)
         self.assertEqual(first, "firs")
-        self.assertLess(time.monotonic() - t0, 10)
+        self.assertLess(time.monotonic() - t0, 25)  # the fake then sleeps 30 s
         threading.Timer(0.2, b.cancel).start()
         t1 = time.monotonic()
         rest = list(gen)
-        self.assertLess(time.monotonic() - t1, 5)
+        self.assertLess(time.monotonic() - t1, 20)
         self.assertEqual(rest, [])
-        self.assertTrue(self.wait_dead(self.records()[0]["pid"]))
+        self.assertTrue(self.wait_dead(self.procs[0]))
 
     def test_cancel_before_first_read_is_not_lost(self):
         b = self.backend()
@@ -466,16 +484,46 @@ class TestStreaming(FakeClaudeCase):
         self.assertEqual("".join(b.stream("y")), "Reply 1 to y.")
 
     def test_timeout(self):
-        self.set_mode(kind="slow", reply="first chunk then a long pause")
-        b = self.backend(timeout=0.5)
+        # Independent of how fast the fake starts: the timeout may fire
+        # before or after it has written anything. The process is taken
+        # from the captured Popen, not from the fake's record file.
+        self.set_mode(kind="slow", reply="first chunk then a long pause", sleep=120)
+        b = self.backend(timeout=2)
         t0 = time.monotonic()
         with self.assertRaises(BackendError) as cm:
             list(b.stream("x"))
-        self.assertLess(time.monotonic() - t0, 5)
-        self.assertIn("within", str(cm.exception))
-        self.assertTrue(self.wait_dead(self.records()[0]["pid"]))
+        self.assertLess(time.monotonic() - t0, 60)  # the fake would take 120 s
+        self.assertIn("within 2 s", str(cm.exception))
+        self.assertEqual(len(self.procs), 1)
+        self.assertTrue(self.wait_dead(self.procs[0]))
         self.set_mode()
         self.assertEqual("".join(b.stream("y")), "Reply 1 to y.")
+
+    def test_cancel_then_new_stream_before_old_is_drained(self):
+        # A cancel aimed at the first reply must not silence the second.
+        self.set_mode(kind="slow", reply="first chunk then a long pause")
+        b = self.backend(sanitize=False)
+        g1 = b.stream("first")
+        self.assertEqual(next(g1), "firs")
+        b.cancel()
+        self.set_mode()
+        g2 = b.stream("second")
+        self.assertEqual(list(g1), [])
+        self.assertEqual("".join(g2), "Reply 1 to second.")
+        self.assertEqual(self.records()[-1]["stdin"], PROMPT_PREFIX + "second")
+
+    def test_new_stream_while_old_reply_holds_the_backend(self):
+        self.set_mode(kind="slow", reply="first chunk then a long pause")
+        b = self.backend(sanitize=False)
+        g1 = b.stream("first")
+        next(g1)
+        b.cancel()
+        with self.assertRaises(BackendError) as cm:
+            list(b.stream("second"))  # g1 not yet drained or closed
+        self.assertIn("already in progress", str(cm.exception))
+        g1.close()
+        self.set_mode()
+        self.assertEqual("".join(b.stream("third")), "Reply 1 to third.")
 
     def test_reply_from_assistant_message_when_no_partials(self):
         self.set_mode(kind="no_partial", reply="whole reply")
@@ -536,8 +584,8 @@ class TestHistory(FakeClaudeCase):
         b.reset()
         t0 = time.monotonic()
         self.assertEqual(list(gen), [])  # ends promptly, no raw exception
-        self.assertLess(time.monotonic() - t0, 3)
-        self.assertTrue(self.wait_dead(self.records()[0]["pid"]))
+        self.assertLess(time.monotonic() - t0, 20)  # the fake sleeps 30 s
+        self.assertTrue(self.wait_dead(self.procs[0]))
         self.set_mode()
         self.assertEqual("".join(b.stream("y")), "Reply 1 to y.")
 
@@ -590,13 +638,13 @@ class TestErrorsAndSafety(FakeClaudeCase):
 
     def test_garbage_collected_backend_leaves_nothing(self):
         self.set_mode(kind="slow", reply="first chunk then a long pause")
-        b = ClaudeCodeBackend(claude_path=self.claude, sanitize=False)
+        b = ClaudeCodeBackend(claude_path=self.claude, sanitize=False, popen=self.popen)
         gen = b.stream("x")
         next(gen)
         workdir = b.workdir
         del gen, b
         gc.collect()
-        self.assertTrue(self.wait_dead(self.records()[0]["pid"]))
+        self.assertTrue(self.wait_dead(self.procs[0]))
         self.assertFalse(os.path.exists(workdir))
 
     def test_interpreter_exit_leaves_nothing(self):
@@ -611,7 +659,7 @@ class TestErrorsAndSafety(FakeClaudeCase):
             "sys.exit(0)  # no close(), generator still open\n")
         env = dict(os.environ, PYTHONPATH=HOST)
         p = subprocess.run([sys.executable, "-c", script, self.claude], env=env,
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr)
         workdir = p.stdout.strip()
         self.assertTrue(workdir)

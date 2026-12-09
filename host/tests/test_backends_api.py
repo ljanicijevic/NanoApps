@@ -102,7 +102,7 @@ def make_sdk(replies=None, error=None, block=None, stop_reason="end_turn",
                 yield c
                 if block and i == 0 and self is sdk.streams[0]:
                     # like a slow network read: returns once the stream is closed
-                    self.closed.wait(10)
+                    self.closed.wait(60)
 
         def get_final_message(self):
             text = "".join(self.chunks)
@@ -280,7 +280,7 @@ class TestConversation(ApiCase):
         threading.Timer(0.2, b.cancel).start()
         for chunk in b.stream("long one"):
             got.append(chunk)
-        self.assertLess(time.monotonic() - t0, 3)
+        self.assertLess(time.monotonic() - t0, 30)  # the stub stalls 60 s
         self.assertEqual(got, ["first "])
         self.assertTrue(sdk.streams[0].closed.is_set())
         # the cancelled turn is not kept; the next request alternates properly

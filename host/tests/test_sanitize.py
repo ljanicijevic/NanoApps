@@ -259,9 +259,11 @@ class TestHoldBack(unittest.TestCase):
                 for i in range(0, len(text), 64):
                     s.feed(text[i:i + 64])
                 s.flush()
-            t_whole = min(self._time(whole) for _ in range(2))
-            t_stream = min(self._time(streamed) for _ in range(2))
-            self.assertLess(t_whole, 3 * t_stream + 0.2, (unit, t_whole, t_stream))
+            # Best of 3 each; quadratic behaviour was ~70x slower here, so a
+            # loose bound still catches it on a loaded machine.
+            t_whole = min(self._time(whole) for _ in range(3))
+            t_stream = min(self._time(streamed) for _ in range(3))
+            self.assertLess(t_whole, 5 * t_stream + 1.0, (unit, t_whole, t_stream))
 
     @staticmethod
     def _time(fn):

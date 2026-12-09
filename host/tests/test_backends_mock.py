@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 from nanoclaude.backends import SYSTEM_PROMPT, Backend, BackendError, get_backend
+from nanoclaude.backends.base import _Reply
 from nanoclaude.backends.mock import MockBackend
 
 
@@ -108,14 +109,22 @@ class TestMock(unittest.TestCase):
         self.assertEqual(b.cancelled_prompts, ["go"])
 
     def test_cancel_from_another_thread_ends_promptly(self):
+        # 1000 chunks x 50 ms = 50 s uncancelled; the bounds below hold on a
+        # loaded machine and still catch a cancel that does not work.
         b = MockBackend(script=["x" * 1000], chunk_size=1, delay=0.05)
         got = []
+        first = threading.Event()
+
+        def canceller():
+            first.wait(30)
+            b.cancel()
+        threading.Thread(target=canceller, daemon=True).start()
         t0 = time.monotonic()
-        threading.Timer(0.2, b.cancel).start()
         for chunk in b.stream("slow"):
             got.append(chunk)
+            first.set()
         elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.0)
+        self.assertLess(elapsed, 30)
         self.assertLess(len("".join(got)), 1000)
         # the next prompt is not affected by the earlier cancel
         b.script = ["next"]
@@ -174,15 +183,56 @@ class TestBaseContract(unittest.TestCase):
         self.assertNotIn(key, str(cm.exception))
 
     def test_timeout(self):
-        b = MockBackend(script=["x" * 100], chunk_size=1, delay=0.05, timeout=0.3)
+        # 50 s uncancelled; the timer may fire late on a loaded machine.
+        b = MockBackend(script=["x" * 1000], chunk_size=1, delay=0.05, timeout=0.5)
         t0 = time.monotonic()
         with self.assertRaises(BackendError) as cm:
             list(b.stream("slow"))
-        self.assertLess(time.monotonic() - t0, 2)
-        self.assertIn("within 0.3 s", str(cm.exception))
+        self.assertLess(time.monotonic() - t0, 30)
+        self.assertIn("within 0.5 s", str(cm.exception))
         b.script = ["quick"]
         b.delay = 0
         self.assertEqual("".join(b.stream("again")), "quick")
+
+    def test_cancel_then_new_stream_before_old_is_drained(self):
+        # Review Round 2, finding 2: this used to return '' for "second".
+        b = MockBackend(script=["one two", "three four"], chunk_size=2, sanitize=False)
+        g1 = b.stream("first")
+        self.assertEqual(next(g1), "on")
+        b.cancel()
+        g2 = b.stream("second")
+        self.assertEqual(list(g1), [])
+        self.assertEqual("".join(g2), "three four")
+        self.assertEqual(b.prompts, ["first", "second"])
+        self.assertEqual(b.cancelled_prompts, ["first"])
+
+    def test_new_stream_while_old_reply_holds_the_backend(self):
+        b = MockBackend(script=["one two", "x", "three"], chunk_size=2, sanitize=False)
+        g1 = b.stream("first")
+        next(g1)
+        b.cancel()
+        with self.assertRaises(BackendError) as cm:
+            list(b.stream("second"))
+        self.assertIn("already in progress", str(cm.exception))
+        g1.close()
+        self.assertEqual("".join(b.stream("third")), "x")
+
+    def test_cancel_targets_only_the_reply_in_progress(self):
+        b = MockBackend(script=["aaaa", "bbbb"], chunk_size=1, sanitize=False)
+        g1 = b.stream("one")
+        next(g1)
+        g2 = b.stream("two")   # created while g1 runs
+        b.cancel()             # aimed at g1, the reply in progress
+        self.assertEqual(list(g1), [])
+        self.assertEqual("".join(g2), "bbbb")
+
+    def test_stale_timer_does_not_cancel_the_next_reply(self):
+        b = MockBackend(script=["quick", "second reply"], timeout=0.2, sanitize=False)
+        self.assertEqual("".join(b.stream("one")), "quick")
+        g2 = b.stream("two")
+        old = _Reply()
+        b._on_timeout(old)     # a timer of an earlier reply firing late
+        self.assertEqual("".join(g2), "second reply")
 
     def test_reset_during_reply_cancels_it(self):
         b = MockBackend(script=["abcdefgh"], chunk_size=1, sanitize=False)
