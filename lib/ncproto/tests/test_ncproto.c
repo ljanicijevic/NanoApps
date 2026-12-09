@@ -1118,6 +1118,250 @@ static void test_retired_epoch(void)
     }
 }
 
+static int retired_has(const ncp_session *s, uint32_t epoch)
+{
+    uint32_t i;
+    for (i = 0; i < NCP_RETIRED_EPOCHS; i++)
+        if (s->retired[i] == epoch)
+            return 1;
+    return 0;
+}
+
+/* Review round 2 of PR #16, finding 2: the host header stops being valid
+ * for this session for a while (magic 0, another nonce), then the same
+ * epoch's header comes back. The device must resume that session as it
+ * was: no NCP_NEW_PEER, no retiring its own live epoch, no restart of the
+ * sequence numbers under the unchanged seed (issue #18). */
+static void same_epoch_case(int how)
+{
+    static pair p;
+    static uint8_t saved[NCP_HDR_SIZE];
+    uint8_t buf[NCP_FRAME_MAX];
+    ncp_frame f, s;
+    ncp_info before;
+    uint32_t seed;
+
+    pair_up(&p, 0, 0);
+    s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "before");
+    CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);
+    CHECK_EQ(host_to_dev(&p), NCP_OK);
+    CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_OK);
+    before = info(&p.dev);
+    seed = p.dev.seed;
+    memcpy(saved, p.dmb + NCP_HOST_HDR_OFF, sizeof saved);
+
+    if (how == 0) {
+        memset(p.dmb + NCP_HOST_HDR_OFF, 0, 4);                 /* magic 0 */
+    } else {
+        uint8_t *h = p.dmb + NCP_HOST_HDR_OFF;                  /* another nonce, valid crc */
+        uint32_t crc;
+        h[NCP_HDR_NONCE] ^= 0x5A;
+        crc = ncp_crc32(0, h, NCP_HDR_CRC);
+        h[60] = (uint8_t)crc; h[61] = (uint8_t)(crc >> 8); h[62] = (uint8_t)(crc >> 16); h[63] = (uint8_t)(crc >> 24);
+    }
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_E_DETACHED);
+    CHECK_EQ(info(&p.dev).attached, 0);
+    memcpy(p.dmb + NCP_HOST_HDR_OFF, saved, sizeof saved);       /* the same epoch is back */
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_OK);          /* Round 2: NCP_NEW_PEER */
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_OK);          /* Round 2: NCP_E_DETACHED */
+    CHECK_EQ(info(&p.dev).attached, 1);
+    CHECK_EQ(info(&p.dev).epoch, p.epoch);
+    CHECK(!retired_has(&p.dev, p.epoch));
+    CHECK_EQ(info(&p.dev).tx_seq, before.tx_seq);                /* no restart */
+    CHECK_EQ(info(&p.dev).rx_seq, before.rx_seq);
+    CHECK_EQ(p.dev.seed, seed);
+
+    /* The session simply carries on, both ways. */
+    s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "after");
+    CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_OK);
+    CHECK_EQ(host_to_dev(&p), NCP_OK);                           /* Round 2: NCP_E_DETACHED */
+    CHECK_EQ(DEV(p.dmb, ncp_recv(&p.dev, buf, sizeof buf, &f)), NCP_OK);
+    CHECK_EQ(f.seq, before.rx_seq);
+    CHECK(f.len == 5 && memcmp(f.payload, "after", 5) == 0);
+    s = mkframe(NCP_T_PROMPT, 0, 2, 0, "still here");
+    CHECK_EQ(DEV(p.dmb, ncp_send(&p.dev, &s)), NCP_OK);
+    CHECK_EQ(s.seq, before.tx_seq);
+    CHECK_EQ(dev_to_host(&p), NCP_OK);
+    CHECK_EQ(HOST(p.hmb, ncp_recv(&p.host, buf, sizeof buf, &f)), NCP_OK);
+    CHECK_EQ(f.seq, before.tx_seq);
+    CHECK_EQ(info(&p.host).rx_torn, 0);
+    CHECK_EQ(info(&p.dev).rx_torn, 0);
+}
+
+static void test_same_epoch_resume(void)
+{
+    static pair p;
+    static uint8_t h[NCP_HDR_SIZE];
+    uint32_t crc;
+
+    same_epoch_case(0);
+    same_epoch_case(1);
+
+    /* A returning header with impossible indices is still corrupt. */
+    pair_up(&p, 0, 0);
+    HOST(p.hmb, ncp_commit(&p.host));
+    link_h2d(&p);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_OK);
+    memcpy(h, p.dmb + NCP_HOST_HDR_OFF, sizeof h);
+    memset(p.dmb + NCP_HOST_HDR_OFF, 0, 4);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_E_DETACHED);
+    h[NCP_HDR_TAIL] = 0xFF; h[NCP_HDR_TAIL + 1] = 0xFF;          /* out of range */
+    crc = ncp_crc32(0, h, NCP_HDR_CRC);
+    h[60] = (uint8_t)crc; h[61] = (uint8_t)(crc >> 8); h[62] = (uint8_t)(crc >> 16); h[63] = (uint8_t)(crc >> 24);
+    memcpy(p.dmb + NCP_HOST_HDR_OFF, h, sizeof h);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_E_CORRUPT);
+    CHECK(!retired_has(&p.dev, p.epoch));
+}
+
+/* The device remembers exactly the last NCP_RETIRED_EPOCHS epochs it left,
+ * oldest forgotten first, and never the epoch it holds. */
+static void test_retired_fifo(void)
+{
+    static pair p;
+    static ncp_session h2;
+    static uint8_t img[NCP_MAILBOX_SIZE];
+    uint32_t k, j, total = 3 * NCP_RETIRED_EPOCHS + 1;
+
+    pair_up(&p, 0, 0);                                           /* holds p.epoch = 0x1000 */
+    for (k = 1; k <= total; k++) {
+        memcpy(img, p.dmb, sizeof img);
+        CHECK_EQ(HOST(img, ncp_host_attach(&h2, img, 0xC0FFEE01u, 0x1000 + k, 0)), NCP_OK);
+        memcpy(p.dmb + NCP_HOST_AREA_OFF, img + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+        CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_NEW_PEER);
+        CHECK(!retired_has(&p.dev, 0x1000 + k));                 /* never the epoch it holds */
+        for (j = 1; j <= NCP_RETIRED_EPOCHS && j <= k; j++)
+            CHECK(retired_has(&p.dev, 0x1000 + k - j));          /* the last N left */
+        if (k > NCP_RETIRED_EPOCHS)
+            CHECK(!retired_has(&p.dev, 0x1000 + k - NCP_RETIRED_EPOCHS - 1));
+    }
+}
+
+/* Section 3: a host header with epoch 0 is impossible (attach refuses it). */
+static void test_epoch_zero(void)
+{
+    static pair p;
+    uint8_t *h;
+    uint32_t crc;
+
+    pair_up(&p, 0, 0);
+    HOST(p.hmb, ncp_commit(&p.host));
+    link_h2d(&p);
+    h = p.dmb + NCP_HOST_HDR_OFF;
+    memset(h + NCP_HDR_EPOCH, 0, 4);
+    crc = ncp_crc32(0, h, NCP_HDR_CRC);
+    h[60] = (uint8_t)crc; h[61] = (uint8_t)(crc >> 8); h[62] = (uint8_t)(crc >> 16); h[63] = (uint8_t)(crc >> 24);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_E_CORRUPT);
+}
+
+/* A host that was replaced stays replaced: once ncp_host_poll returned
+ * NCP_E_DETACHED it never falls back to NCP_E_PENDING (which would tell
+ * the host to keep writing its header), and recv/send say so too. */
+static void test_host_detached_sticky(void)
+{
+    static pair p;
+    static ncp_session h2;
+    static uint8_t img[NCP_MAILBOX_SIZE];
+    uint8_t buf[NCP_FRAME_MAX];
+    ncp_frame f, s;
+
+    pair_up(&p, 0, 0);
+    memcpy(img, p.dmb, sizeof img);
+    CHECK_EQ(HOST(img, ncp_host_attach(&h2, img, 0xC0FFEE01u, p.epoch + 1, 0)), NCP_OK);
+    memcpy(p.dmb + NCP_HOST_AREA_OFF, img + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_NEW_PEER);
+    DEV(p.dmb, ncp_commit(&p.dev));
+    link_d2h(&p);
+    CHECK_EQ(HOST(p.hmb, ncp_host_poll(&p.host)), NCP_E_DETACHED);
+    CHECK_EQ(HOST(p.hmb, ncp_host_poll(&p.host)), NCP_E_DETACHED);   /* was NCP_E_PENDING */
+    CHECK_EQ(HOST(p.hmb, ncp_recv(&p.host, buf, sizeof buf, &f)), NCP_E_DETACHED);
+    s = mkframe(NCP_T_TEXT_DELTA, 0, 1, 0, "late");
+    CHECK_EQ(HOST(p.hmb, ncp_send(&p.host, &s)), NCP_E_DETACHED);
+    CHECK_EQ(info(&p.host).attached, 0);
+    /* A fresh attach on the same session object starts clean. */
+    CHECK_EQ(HOST(p.hmb, ncp_host_attach(&p.host, p.hmb, 0xC0FFEE01u, p.epoch + 2, 0)), NCP_OK);
+    CHECK_EQ(HOST(p.hmb, ncp_host_poll(&p.host)), NCP_E_PENDING);
+}
+
+/* Review round 1 of PR #21, finding 3: two hosts attach at about the same
+ * time. A host whose epoch was never acknowledged, and which sees the device
+ * adopt an epoch that is neither its own nor the one the device held when
+ * it attached, lost: it is replaced (final), not pending. */
+static void test_pending_host_replaced(void)
+{
+    static pair p;
+    static ncp_session a, b;
+    static uint8_t ia[NCP_MAILBOX_SIZE], ib[NCP_MAILBOX_SIZE];
+    uint8_t buf[NCP_FRAME_MAX];
+    ncp_frame f;
+
+    pair_up(&p, 0, 0);                                     /* device holds p.epoch */
+    memcpy(ia, p.dmb, NCP_PAGE_SIZE);
+    CHECK_EQ(HOST(ia, ncp_host_attach(&a, ia, 0xC0FFEE01u, 0xA1, 0)), NCP_OK);
+    memcpy(ib, p.dmb, NCP_PAGE_SIZE);
+    CHECK_EQ(HOST(ib, ncp_host_attach(&b, ib, 0xC0FFEE01u, 0xB2, 0)), NCP_OK);
+    /* A polls before anything changed: pending. */
+    memcpy(ia, p.dmb, NCP_PAGE_SIZE);
+    CHECK_EQ(HOST(ia, ncp_host_poll(&a)), NCP_E_PENDING);
+    /* B's sectors land last; the device adopts B. */
+    memcpy(p.dmb + NCP_HOST_AREA_OFF, ib + NCP_HOST_AREA_OFF, NCP_HOST_AREA_SIZE);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_NEW_PEER);
+    DEV(p.dmb, ncp_commit(&p.dev));
+    memcpy(ia, p.dmb, NCP_PAGE_SIZE);
+    CHECK_EQ(HOST(ia, ncp_host_poll(&a)), NCP_E_DETACHED);   /* was NCP_E_PENDING */
+    CHECK_EQ(HOST(ia, ncp_host_poll(&a)), NCP_E_DETACHED);
+    CHECK_EQ(HOST(ia, ncp_recv(&a, buf, sizeof buf, &f)), NCP_E_DETACHED);
+    memcpy(ib, p.dmb, NCP_PAGE_SIZE);
+    CHECK_EQ(HOST(ib, ncp_host_poll(&b)), NCP_NEW_PEER);     /* B is unaffected */
+}
+
+/* Review round 1 of PR #21, finding 7: a CRC-valid older copy of the peer
+ * header (same epoch, smaller heartbeat) is a stale read. Before, a tail
+ * nearly a lap behind passed as forward movement and the device then
+ * overwrote unconsumed frames. Now it is torn: the previous view stays. */
+static void test_older_header_copy(void)
+{
+    static pair p;
+    static uint8_t old_hdr[NCP_HDR_SIZE], old_page0[NCP_PAGE_SIZE];
+    uint8_t buf[NCP_FRAME_MAX];
+    ncp_frame f, s;
+    ncp_info before;
+    int n = 0;
+
+    pair_up(&p, 0, 0);
+    HOST(p.hmb, ncp_commit(&p.host));
+    link_h2d(&p);
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_OK);
+    memcpy(old_hdr, p.dmb + NCP_HOST_HDR_OFF, sizeof old_hdr);    /* tail T0 */
+    s = mkframe(NCP_T_PROMPT, 0, 1, 0, "twenty eight byte");      /* 37 bytes */
+    CHECK_EQ(DEV(p.dmb, ncp_send(&p.dev, &s)), NCP_OK);
+    CHECK_EQ(dev_to_host(&p), NCP_OK);
+    CHECK_EQ(HOST(p.hmb, ncp_recv(&p.host, buf, sizeof buf, &f)), NCP_OK);
+    CHECK_EQ(host_to_dev(&p), NCP_OK);                            /* tail T0 + 37 */
+    while (DEV(p.dmb, ncp_send(&p.dev, &s)) == NCP_OK)            /* fill the D2H ring */
+        n++;
+    CHECK(n > 5);
+    DEV(p.dmb, ncp_commit(&p.dev));
+    before = info(&p.dev);
+    memcpy(p.dmb + NCP_HOST_HDR_OFF, old_hdr, sizeof old_hdr);    /* stale copy */
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_E_TORN);       /* was NCP_OK */
+    CHECK_EQ(info(&p.dev).tx_free, before.tx_free);               /* no space invented */
+    CHECK_EQ(DEV(p.dmb, ncp_send(&p.dev, &s)), NCP_E_FULL);
+    link_h2d(&p);                                                 /* the current header again */
+    CHECK_EQ(DEV(p.dmb, ncp_dev_poll(&p.dev)), NCP_OK);
+
+    /* Host side: an older device page is torn too. */
+    memcpy(old_page0, p.dmb, sizeof old_page0);
+    DEV(p.dmb, ncp_commit(&p.dev));
+    CHECK_EQ(dev_to_host(&p), NCP_OK);
+    memcpy(p.hmb, old_page0, sizeof old_page0);
+    CHECK_EQ(HOST(p.hmb, ncp_host_poll(&p.host)), NCP_E_TORN);
+    link_d2h(&p);
+    CHECK_EQ(HOST(p.hmb, ncp_host_poll(&p.host)), NCP_OK);
+    for (n = 0; HOST(p.hmb, ncp_recv(&p.host, buf, sizeof buf, &f)) == NCP_OK; n++) {}
+    CHECK(n > 5);
+    CHECK_EQ(info(&p.host).rx_torn, 0);
+}
+
 /* Teardown is instance-scoped and idempotent. */
 static void test_teardown_scope(void)
 {
@@ -1434,6 +1678,12 @@ int main(void)
     test_old_epoch_d2h();
     test_old_epoch_h2d();
     test_retired_epoch();
+    test_same_epoch_resume();
+    test_retired_fifo();
+    test_epoch_zero();
+    test_host_detached_sticky();
+    test_pending_host_replaced();
+    test_older_header_copy();
     test_teardown_scope();
     test_write_guard();
     test_oversize_and_empty_send();
