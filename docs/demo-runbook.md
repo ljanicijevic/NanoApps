@@ -70,7 +70,7 @@ in Connected mode without a mounted volume, so remount before installing:
 **A2. Build and check the image.**
 ```sh
 NC_TRANSPORT=usb ./start build claude | tee "$RUN/a02-build.txt"
-ls -l apps/claude/build/claude.hbapp            # 239,208 bytes on 9 Dec (budget 400,000)
+ls -l apps/claude/build/claude.hbapp            # 239,316 bytes with the wake lock (fee9f03) (budget 400,000)
 strings apps/claude/build/claude.hbapp | grep -c 'nanoclaude-app/0.1 usb cache-sync'   # 1
 strings apps/claude/build/claude.hbapp | grep -c 'Self-test'                           # 0
 shasum -a 256 apps/claude/build/claude.hbapp >> "$RUN/a02-build.txt"
