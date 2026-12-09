@@ -83,6 +83,7 @@ void nc_transcript_init(nc_transcript *t)
     t->dropped = 0;
     t->pend_len = 0;
     t->pend_need = 0;
+    t->role = 0;
     t->text[0] = 0;
 }
 
@@ -94,7 +95,12 @@ void nc_transcript_begin(nc_transcript *t, nc_role role)
     if (role == NC_ROLE_USER) {
         if (t->len > 0) put_str(t, "\n");
         put_str(t, NC_TRANSCRIPT_USER_PREFIX);
+    } else if (role == NC_ROLE_REPLY && t->role == NC_ROLE_USER && t->len > 0) {
+        /* Without this, the continuation lines of a wrapped prompt look
+         * exactly like reply lines (QA of #15 on the device). */
+        put_str(t, "\n");
     }
+    t->role = (uint8_t)role;
 }
 
 #define STAGE 64u

@@ -68,7 +68,7 @@ static void test_append_and_roles(void)
     nc_transcript_begin(&T, NC_ROLE_REPLY);
     nc_transcript_append(&T, "hel", 3);
     nc_transcript_append(&T, "lo", 2);
-    CHECK(strcmp(T.text, "> hi\nhello") == 0);
+    CHECK(strcmp(T.text, "> hi\n\nhello") == 0);
 
     nc_transcript_begin(&T, NC_ROLE_USER);
     nc_transcript_append_str(&T, "again");
@@ -76,7 +76,7 @@ static void test_append_and_roles(void)
     nc_transcript_append_str(&T, "ok\n");
     nc_transcript_begin(&T, NC_ROLE_NOTE);
     nc_transcript_append_str(&T, "[cancelled]");
-    CHECK(strcmp(T.text, "> hi\nhello\n\n> again\nok\n[cancelled]") == 0);
+    CHECK(strcmp(T.text, "> hi\n\nhello\n\n> again\n\nok\n[cancelled]") == 0);
     CHECK(nc_transcript_len(&T) == strlen(T.text));
     check_invariants();
 }
@@ -236,10 +236,51 @@ static void test_drop_prefers_line_boundary(void)
     CHECK(T.text[T.len - 1] == 'd');
 }
 
+/* A prompt long enough to wrap onto several label lines is kept apart from
+ * the reply by a blank line (its continuation lines carry no "> "); notes
+ * and replies that do not follow a prompt get no extra line. */
+static void test_reply_separated_from_wrapped_prompt(void)
+{
+    const char *prompt = "this prompt is long enough to wrap onto three or four lines on the screen";
+    const char *nl;
+    nc_transcript_init(&T);
+    nc_transcript_begin(&T, NC_ROLE_USER);
+    nc_transcript_append_str(&T, prompt);
+    nc_transcript_begin(&T, NC_ROLE_REPLY);
+    nc_transcript_append_str(&T, "reply");
+    if (NC_TRANSCRIPT_CAP >= 128u) {
+        nl = strstr(T.text, prompt);
+        CHECK(nl == T.text + 2);
+        CHECK(strcmp(nl + strlen(prompt), "\n\nreply") == 0);
+    }
+    check_invariants();
+    /* A reply that does not follow a prompt (a second REPLY begin, or one
+     * after a note) starts on a fresh line only. */
+    nc_transcript_init(&T);
+    nc_transcript_begin(&T, NC_ROLE_NOTE);
+    nc_transcript_append_str(&T, "[x]");
+    nc_transcript_begin(&T, NC_ROLE_REPLY);
+    nc_transcript_append_str(&T, "r");
+    CHECK(strcmp(T.text, "[x]\nr") == 0);
+    /* An empty transcript gets no leading blank line. */
+    nc_transcript_init(&T);
+    nc_transcript_begin(&T, NC_ROLE_REPLY);
+    nc_transcript_append_str(&T, "r");
+    CHECK(strcmp(T.text, "r") == 0);
+    /* A note right after the prompt (send failed) is unchanged. */
+    nc_transcript_init(&T);
+    nc_transcript_begin(&T, NC_ROLE_USER);
+    nc_transcript_append_str(&T, "p");
+    nc_transcript_begin(&T, NC_ROLE_NOTE);
+    nc_transcript_append_str(&T, "[n]");
+    CHECK(strcmp(T.text, "> p\n[n]") == 0);
+}
+
 int main(void)
 {
     test_empty();
     test_append_and_roles();
+    test_reply_separated_from_wrapped_prompt();
     test_sanitise();
     test_utf8_split_across_appends();
     test_overflow_drops_whole_lines();
