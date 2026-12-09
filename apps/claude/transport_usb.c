@@ -144,6 +144,7 @@ static bool usb_init(const nc_transport_cb *cb, void *ui)
         return false;
     s_up = true;
     hb_lv_set_frame_cb(usb_frame);
+    hb_wake_lock(true);      /* no touch during a reply: keep the frame loop lit */
     return true;
 }
 
@@ -172,6 +173,7 @@ static void usb_shutdown(void)
     if (!s_up)
         return;
     s_up = false;
+    hb_wake_lock(false);
     hb_lv_set_frame_cb(0);
     nc_mb_shutdown(&s_mb);
 }
