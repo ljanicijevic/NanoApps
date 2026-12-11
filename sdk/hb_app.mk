@@ -19,6 +19,9 @@
 #     HB_FPU ?= neon
 #     CHECK_NO_THUMB_FP ?= 0  (1 = reject VFP/NEON in every Thumb region)
 #     THUMB_FP_ALLOW ?=       (diagnostic-only exact function allowlist)
+#
+# EXTENSION := 1 builds a resident extension (sdk/hb_extension.h) instead of an
+# app: see the EXTENSION block below and system/extensions/counter/.
 
 SDK_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 REPO_DIR := $(abspath $(SDK_DIR)/..)
@@ -112,6 +115,18 @@ ifeq ($(GL_SURFACE),1)
   # shared touch source, available if a GL app wants it (gc-sections drops it if not)
   SRCS += $(SDK_DIR)/hb_gl_surface.c $(SDK_DIR)/hb_surface_input.c
   EXTRA_CFLAGS += -DHB_GL_SURFACE_APP -DHB_LV_RELOC
+endif
+
+# EXTENSION := 1 — a resident extension (sdk/hb_extension.h): a relocatable image
+# whose entry is payload_entry, like netd. Besides build/$(APP_NAME).hbapp it
+# writes build/Extensions/$(APP_NAME).hbapp, wrapped in the checked slot format
+# the resident loads, ready to copy to /Library/Extensions/ (./start extension
+# install does that). An extension usually sets SDK_SRCS_ONLY to the few SDK
+# files it calls, so it carries no unused code into the resident's heap.
+# Extensions kept outside this repository include this file by its path.
+EXTENSION ?= 0
+ifeq ($(EXTENSION),1)
+  RELOC := 1
 endif
 
 LV_SURFACE ?= 0
@@ -264,10 +279,13 @@ ifeq ($(RELOC),1)
 else
   APP_OUT := $(BUILD)/$(APP_NAME).bin
 endif
+ifeq ($(EXTENSION),1)
+  EXTENSION_OUT := $(BUILD)/Extensions/$(APP_NAME).hbapp
+endif
 
 .PHONY: all clean inspect
 
-all: $(APP_OUT)
+all: $(APP_OUT) $(EXTENSION_OUT)
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -310,6 +328,14 @@ $(BUILD)/$(APP_NAME).reloc.elf: $(SRCS) $(SDK_SRCS) $(LDLIBS_LVGL) $(wildcard $(
 $(BUILD)/$(APP_NAME).hbapp: $(BUILD)/$(APP_NAME).reloc.elf
 	$(PYTHON) $(REPO_DIR)/tools/mkrelocapp.py $< $@ payload_entry
 	@echo "=== $@ ===" && wc -c $@
+
+# The install-ready extension: the image above with the ABI/firmware/version
+# words and checksum the resident checks before running any of its code.
+ifeq ($(EXTENSION),1)
+$(EXTENSION_OUT): $(BUILD)/$(APP_NAME).hbapp $(REPO_DIR)/tools/wrap_resident_slot.py
+	@mkdir -p $(dir $@)
+	$(PYTHON) $(REPO_DIR)/tools/wrap_resident_slot.py $< $@
+endif
 
 inspect: $(BUILD)/$(APP_NAME).elf
 	arm-none-eabi-objdump -d -M force-thumb $<
