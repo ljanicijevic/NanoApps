@@ -7,8 +7,11 @@ No second computer or SSH dependency is needed. Firmware tools live in firmware/
   start build [apps...]       compile only (no device writes)
   start package APP           build a standalone, copy-to-iPod app ZIP
   start install [apps...]     merge apps into the on-device catalog
-  start extension build|install DIR   build (and install) a resident extension
-  start extension remove NAME remove an installed resident extension
+  start extension build DIR   build a resident extension (no device writes)
+  start extension install DIR build one and copy it to /Library/Extensions/
+  start extension remove NAME delete one from /Library/Extensions/
+                              (DIR: a folder anywhere, a name under
+                              system/extensions/, or a built .hbapp slot)
   start firmware build --revision 2012|2015   build, never flash
   start new NAME              scaffold an app
   start run HARNESS           build and execute a one-off SCSI harness
@@ -27,7 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 from macos_transport import MacDevice, devices as mac_devices
 from app_install import install as install_app_files
 from app_install import (extension_filename, install_extension, installed_extensions,
-                         remove_extension, EXTENSION_MAX, EXTENSION_OFF)
+                         remove_extension, validate_extension_slot, EXTENSION_MAX,
+                         EXTENSION_OFF)
 from runtime_compat import ABI as RUNTIME_ABI
 
 ROOT = Path(__file__).resolve().parent
@@ -1037,6 +1041,20 @@ def setup_firmware(tr):
     tr.loader_bundle = bundle
 
 
+def _runtime_ready(tr):
+    """True when the iPod reports the NanoApps runtime this checkout installs
+    for (its boot report, read over C6/98)."""
+    try:
+        report = tr.peek(0x086c9b84, 512)
+        return (len(report) == 512 and
+            struct.unpack_from('<I', report, 0x2c)[0] == 0x32505452 and
+            struct.unpack_from('<I', report, 0x160)[0] == RUNTIME_ABI and
+            struct.unpack_from('<I', report, 0x164)[0] == 4 and
+            struct.unpack_from('<I', report, 0x168)[0] == 0x4449534b)
+    except (RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return False
+
+
 def _install_disk(tr, src, data, data_force):
     """Mount the iPod and merge the staged /Apps tree, preserving user data."""
     if tr.mode == "local":
@@ -1048,15 +1066,7 @@ def _install_disk(tr, src, data, data_force):
         loader = getattr(tr, "loader_bundle", None)
         runtime_ready = False
         if not loader:
-            try:
-                report = tr.peek(0x086c9b84, 512)
-                runtime_ready = (len(report) == 512 and
-                    struct.unpack_from('<I', report, 0x2c)[0] == 0x32505452 and
-                    struct.unpack_from('<I', report, 0x160)[0] == RUNTIME_ABI and
-                    struct.unpack_from('<I', report, 0x164)[0] == 4 and
-                    struct.unpack_from('<I', report, 0x168)[0] == 0x4449534b)
-            except (RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                pass
+            runtime_ready = _runtime_ready(tr)
             # SCSI reads unmount the disk on macOS; reacquire the current mount.
             if tr.darwin:
                 mount = tr.mac.mount()
@@ -1207,14 +1217,27 @@ def cmd_install(args, tr):
 
 
 # ---- resident extensions (sdk/hb_extension.h) ---------------------------------
+def _checked_extension(path):
+    """Exit with a message unless `path` is an extension slot the resident would
+    load under its own file name."""
+    try:
+        extension_filename(path.name)
+        validate_extension_slot(path.read_bytes())
+    except (ValueError, OSError) as e:
+        raise SystemExit(f"{path}: {e}")
+    return path
+
+
 def _extension_slot(target):
     """Build an extension and return its install-ready slot.
 
     TARGET is a folder whose Makefile sets EXTENSION := 1 (anywhere: the checkout
     is passed to it as NANOAPPS), the name of one under system/extensions/, or an
-    already built slot (build/Extensions/NAME.hbapp)."""
+    already built slot (build/Extensions/NAME.hbapp). The slot is checked as the
+    resident will check it."""
     path = Path(target).expanduser()
     if path.is_file():
+        print(f"valid extension slot: {_checked_extension(path)}")
         return path
     if not path.is_dir() and (ROOT / "system/extensions" / target).is_dir():
         path = ROOT / "system/extensions" / target
@@ -1232,14 +1255,12 @@ def _extension_slot(target):
     if len(built) != 1:
         raise SystemExit(f"expected one file in {path / 'build/Extensions'}, found {len(built)} "
                          "(does the Makefile set EXTENSION := 1? run make clean after renaming)")
-    print(f"built {built[0]}")
+    print(f"built {_checked_extension(built[0])}")
     return built[0]
 
 
 def _mount_ipod_disk(tr):
     """Mount the iPod's FAT partition and return its root, as _install_disk does."""
-    if tr.mode != "local":
-        raise SystemExit("Extension installation requires a directly attached Mac or Linux host.")
     if tr.darwin:
         return tr.mac.mount()
     tr.sh(_fat_mount_prep(tr.dev(), tr.part(), tr.mnt()))
@@ -1249,40 +1270,52 @@ def _mount_ipod_disk(tr):
 def cmd_extension(args, tr):
     """Install or remove /Library/Extensions/NAME.hbapp, then restart so the
     resident loads the new set (it loads extensions once per boot)."""
-    from wrap_resident_slot import validate_slot
+    # Check everything that can be checked here before touching the iPod.
     if args.operation == "install":
         slot = _extension_slot(args.target)
-        # Check everything that can be checked here before touching the iPod.
-        try:
-            extension_filename(slot.name)
-            validate_slot(slot.read_bytes())
-        except ValueError as e:
-            raise SystemExit(f"{slot}: {e}")
-        ensure_device_deps(tr)
-        mount = _mount_ipod_disk(tr)
-        names = install_extension(slot, mount)
-        print(f"Installed /Library/Extensions/{slot.name}")
+        filename = extension_filename(slot.name)
     else:
-        name = args.target
         try:
-            extension_filename(name)
+            filename = extension_filename(args.target)
         except ValueError as e:
             raise SystemExit(str(e))
-        ensure_device_deps(tr)
-        mount = _mount_ipod_disk(tr)
-        if not remove_extension(mount, name):
-            print(f"{name} was not installed")
+    if tr.mode != "local":
+        raise SystemExit("Extension installation requires a directly attached Mac or Linux host.")
+    ensure_device_deps(tr)
+    # Extensions need the resident that loads them; a stock or older iPod would
+    # only collect files. (Read before mounting: on macOS a SCSI read unmounts.)
+    if not _runtime_ready(tr):
+        raise SystemExit("This iPod is not running the current NanoApps runtime: set it up "
+                         "with ./start install first. Nothing was changed.")
+    mount = _mount_ipod_disk(tr)
+    try:
+        if args.operation == "install":
+            names = install_extension(slot, mount)
+            print(f"Installed /Library/Extensions/{filename}")
+            changed = True
         else:
-            print(f"Removed /Library/Extensions/{name.removesuffix('.hbapp')}.hbapp")
-        names = installed_extensions(mount)
-    subprocess.run(["sync"], check=True)
+            removed, guard = remove_extension(mount, args.target)
+            print(f"Removed /Library/Extensions/{filename}" if removed
+                  else f"/Library/Extensions/{filename} was not installed")
+            if guard:
+                print("Removed /Library/Extensions/starting: the next boot loads extensions again")
+            changed = removed or guard
+            names = installed_extensions(mount)
+        subprocess.run(["sync"], check=True)
+    except (ValueError, OSError, subprocess.CalledProcessError) as e:
+        subprocess.run(["sync"], check=False)
+        tr.eject()
+        raise SystemExit(f"extension {args.operation} failed: {e}")
     print(f"Extensions ({len(names)}): {', '.join(names) or 'none'}")
     if len(names) > EXTENSION_MAX:
         print(f"warning: the resident loads only the first {EXTENSION_MAX} in name order; "
               f"not loaded: {', '.join(names[EXTENSION_MAX:])}")
     if (mount / "Library/Extensions" / EXTENSION_OFF).exists():
         print("note: /Library/Extensions/disabled exists, so no extension is loaded")
-    if args.no_restart:
+    if not changed:
+        tr.eject()
+        print("Nothing to do; the iPod was not restarted.")
+    elif args.no_restart:
         tr.eject()
         print("The change takes effect at the next restart.")
     else:
