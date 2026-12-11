@@ -58,11 +58,11 @@ class ContractTests(unittest.TestCase):
         self.assertIn('#define HB_EXTENSION_NAME_MAX    %du' % app.EXTENSION_NAME_MAX, header)
 
     def test_name_rule_matches_the_contract(self):
-        loaded = ['a.hbapp', 'my.ext.hbapp', 'Counter.HBAPP', 'x.hbapp.hbapp', 'sp ace.hbapp',
-                  'café.hbapp', 'starting.hbapp', 'x' * 41 + '.hbapp']
+        loaded = ['a.hbapp', 'my.ext.hbapp', 'Counter.HBAPP', 'x.hbapp.hbapp', 'my_ext-2.hbapp',
+                  'starting.hbapp', 'x' * 41 + '.hbapp']
         ignored = ['.hbapp', '.hidden.hbapp', 'counter', 'counter.hbapp.tmp', 'starting',
-                   'disabled', 'x' * 42 + '.hbapp', 'é' * 21 + '.hbapp', 'a/b.hbapp',
-                   'a\\b.hbapp', 'nul\0.hbapp', 'nl\n.hbapp', '']
+                   'disabled', 'x' * 42 + '.hbapp', 'sp ace.hbapp', 'café.hbapp', 'a+b.hbapp',
+                   'a/b.hbapp', 'a\\b.hbapp', 'nul\0.hbapp', 'nl\n.hbapp', 'a.hbapp\n', '']
         for name in loaded:
             with self.subTest(name=name):
                 self.assertTrue(app.is_extension_name(name))
@@ -72,7 +72,8 @@ class ContractTests(unittest.TestCase):
                 self.assertFalse(app.is_extension_name(name))
         self.assertEqual(app.extension_filename('counter'), 'counter.hbapp')
         self.assertEqual(app.extension_filename('my.ext'), 'my.ext.hbapp')
-        for name in ('', '.hbapp', '.hidden', 'a/b', '../counter', '..', '.', 'x' * 42, 'nul\0'):
+        for name in ('', '.hbapp', '.hidden', 'a/b', '../counter', '..', '.', 'x' * 42, 'nul\0',
+                     'café', 'sp ace'):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 app.extension_filename(name)
 
@@ -105,12 +106,13 @@ class InstallTests(ExtensionTestCase):
         # The off file is the user's own switch.
         self.assertTrue((self.folder / 'disabled').exists())
 
-    def test_install_takes_an_explicit_name_but_not_an_empty_one(self):
-        app.install_extension(self.built(), self.volume, name='renamed')
-        self.assertEqual(self.files(), ['renamed.hbapp'])
-        with self.assertRaises(ValueError):
-            app.install_extension(self.built(), self.volume, name='')
-        self.assertEqual(self.files(), ['renamed.hbapp'])
+    def test_install_takes_the_slot_name_and_refuses_one_the_resident_ignores(self):
+        app.install_extension(self.built('noext'), self.volume)
+        self.assertEqual(self.files(), ['noext.hbapp'])
+        for name in ('café.hbapp', 'sp ace.hbapp', '.hidden.hbapp'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                app.install_extension(self.built(name), self.volume)
+        self.assertEqual(self.files(), ['noext.hbapp'])
 
     def test_install_clears_the_guard_file(self):
         self.folder.mkdir(parents=True)
@@ -202,10 +204,10 @@ class RemoveTests(ExtensionTestCase):
 
     def test_remove_takes_any_name_the_resident_loads(self):
         self.folder.mkdir(parents=True)
-        for name in ('my.ext.hbapp', 'Upper.HBAPP', 'sp ace.hbapp'):
+        for name in ('my.ext.hbapp', 'Upper.HBAPP', 'my_ext-2.hbapp'):
             (self.folder / name).write_bytes(slot())
-        self.assertEqual(app.installed_extensions(self.volume), ['Upper.HBAPP', 'my.ext.hbapp', 'sp ace.hbapp'])
-        for name in ('my.ext', 'Upper.HBAPP', 'sp ace.hbapp'):
+        self.assertEqual(app.installed_extensions(self.volume), ['Upper.HBAPP', 'my.ext.hbapp', 'my_ext-2.hbapp'])
+        for name in ('my.ext', 'Upper.HBAPP', 'my_ext-2.hbapp'):
             self.assertEqual(app.remove_extension(self.volume, name), (True, False))
         self.assertEqual(self.files(), [])
 
@@ -271,7 +273,7 @@ class ListingTests(ExtensionTestCase):
     def test_installed_extensions_lists_in_load_order(self):
         self.folder.mkdir(parents=True)
         for name in ('b.hbapp', 'B.hbapp.tmp', 'a_2.HBAPP', '.nanoapps-x.hbapp', 'disabled',
-                     'starting', 'x' * 42 + '.hbapp', 'Z.hbapp'):
+                     'starting', 'x' * 42 + '.hbapp', 'sp ace.hbapp', 'Z.hbapp'):
             (self.folder / name).write_bytes(b'')
         (self.folder / 'dir.hbapp').mkdir()
         self.assertEqual(app.installed_extensions(self.volume), ['Z.hbapp', 'a_2.HBAPP', 'b.hbapp'])
