@@ -43,7 +43,7 @@ jobs:
       - name: Check loader, resident, demo hooks and installer
         run: |
           make -s -C tools/fixtures/untether_bootstrap
-          PYTHONPATH=tools python -m unittest test_firmware_publisher test_untether test_demo_statusbar test_compat_fixes test_device_reboot test_app_install test_release test_app_packages test_live_apps test_deferred_stage test_disk_bootstrap test_checked_reloc_loader test_firmware_cache
+          PYTHONPATH=tools python -m unittest test_firmware_publisher test_untether test_demo_statusbar test_compat_fixes test_device_reboot test_app_install test_release test_app_packages test_live_apps test_deferred_stage test_disk_bootstrap test_checked_reloc_loader test_firmware_cache test_ext_registry test_extension_build test_extension_install test_extension_start test_extension_loader
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release

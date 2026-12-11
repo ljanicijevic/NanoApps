@@ -130,7 +130,10 @@ class ChainMachine:
         self.extra_handlers = {}
         self.uc.hook_add(UC_HOOK_INTR, self.interrupt)
         self.uc.hook_add(UC_HOOK_CODE, self.on_call)
-        self.uc.hook_add(UC_HOOK_MEM_WRITE, self.on_write)
+        # Kept so a test can remove it: while a memory-write hook is installed,
+        # Unicorn 2.1.4 can carry a Thumb IT block's state past the end of a
+        # block whose condition failed, and skip the next instructions.
+        self.write_hook = self.uc.hook_add(UC_HOOK_MEM_WRITE, self.on_write)
         self.uc.hook_add(UC_HOOK_MEM_INVALID, self.on_invalid)
         boot_fns = {"hb_fs_exists": "exists", "hb_fs_size_at": "size",
                     "hb_fs_read_at": "read", "hb_os_alloc": "alloc",
