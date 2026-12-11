@@ -7,6 +7,8 @@ No second computer or SSH dependency is needed. Firmware tools live in firmware/
   start build [apps...]       compile only (no device writes)
   start package APP           build a standalone, copy-to-iPod app ZIP
   start install [apps...]     merge apps into the on-device catalog
+  start extension build|install DIR   build (and install) a resident extension
+  start extension remove NAME remove an installed resident extension
   start firmware build --revision 2012|2015   build, never flash
   start new NAME              scaffold an app
   start run HARNESS           build and execute a one-off SCSI harness
@@ -24,6 +26,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 from macos_transport import MacDevice, devices as mac_devices
 from app_install import install as install_app_files
+from app_install import (extension_filename, install_extension, installed_extensions,
+                         remove_extension, EXTENSION_MAX, EXTENSION_OFF)
 from runtime_compat import ABI as RUNTIME_ABI
 
 ROOT = Path(__file__).resolve().parent
@@ -1202,6 +1206,89 @@ def cmd_install(args, tr):
         _deploy_apps(tr, names, data, data_force, resident_only, untethered)
 
 
+# ---- resident extensions (sdk/hb_extension.h) ---------------------------------
+def _extension_slot(target):
+    """Build an extension and return its install-ready slot.
+
+    TARGET is a folder whose Makefile sets EXTENSION := 1 (anywhere: the checkout
+    is passed to it as NANOAPPS), the name of one under system/extensions/, or an
+    already built slot (build/Extensions/NAME.hbapp)."""
+    path = Path(target).expanduser()
+    if path.is_file():
+        return path
+    if not path.is_dir() and (ROOT / "system/extensions" / target).is_dir():
+        path = ROOT / "system/extensions" / target
+    if not (path / "Makefile").is_file():
+        raise SystemExit(f"no extension at {target}: give a folder with a Makefile, "
+                         "a name under system/extensions/, or a built .hbapp")
+    # Extensions need only the ARM toolchain and pyelftools, not LVGL or the icon set.
+    import importlib.util
+    if not (_have("arm-none-eabi-gcc") and _have("make") and importlib.util.find_spec("elftools")):
+        raise SystemExit("building an extension needs arm-none-eabi-gcc, make and pyelftools: "
+                         "run ./start deps")
+    subprocess.run(["make", "-s", "-C", str(path.resolve()), f"NANOAPPS={ROOT}",
+                    f"PYTHON={sys.executable}"], check=True)
+    built = sorted((path / "build/Extensions").glob("*.hbapp"))
+    if len(built) != 1:
+        raise SystemExit(f"expected one file in {path / 'build/Extensions'}, found {len(built)} "
+                         "(does the Makefile set EXTENSION := 1? run make clean after renaming)")
+    print(f"built {built[0]}")
+    return built[0]
+
+
+def _mount_ipod_disk(tr):
+    """Mount the iPod's FAT partition and return its root, as _install_disk does."""
+    if tr.mode != "local":
+        raise SystemExit("Extension installation requires a directly attached Mac or Linux host.")
+    if tr.darwin:
+        return tr.mac.mount()
+    tr.sh(_fat_mount_prep(tr.dev(), tr.part(), tr.mnt()))
+    return Path(tr.mnt())
+
+
+def cmd_extension(args, tr):
+    """Install or remove /Library/Extensions/NAME.hbapp, then restart so the
+    resident loads the new set (it loads extensions once per boot)."""
+    from wrap_resident_slot import validate_slot
+    if args.operation == "install":
+        slot = _extension_slot(args.target)
+        # Check everything that can be checked here before touching the iPod.
+        try:
+            extension_filename(slot.name)
+            validate_slot(slot.read_bytes())
+        except ValueError as e:
+            raise SystemExit(f"{slot}: {e}")
+        ensure_device_deps(tr)
+        mount = _mount_ipod_disk(tr)
+        names = install_extension(slot, mount)
+        print(f"Installed /Library/Extensions/{slot.name}")
+    else:
+        name = args.target
+        try:
+            extension_filename(name)
+        except ValueError as e:
+            raise SystemExit(str(e))
+        ensure_device_deps(tr)
+        mount = _mount_ipod_disk(tr)
+        if not remove_extension(mount, name):
+            print(f"{name} was not installed")
+        else:
+            print(f"Removed /Library/Extensions/{name.removesuffix('.hbapp')}.hbapp")
+        names = installed_extensions(mount)
+    subprocess.run(["sync"], check=True)
+    print(f"Extensions ({len(names)}): {', '.join(names) or 'none'}")
+    if len(names) > EXTENSION_MAX:
+        print(f"warning: the resident loads only the first {EXTENSION_MAX} in name order; "
+              f"not loaded: {', '.join(names[EXTENSION_MAX:])}")
+    if (mount / "Library/Extensions" / EXTENSION_OFF).exists():
+        print("note: /Library/Extensions/disabled exists, so no extension is loaded")
+    if args.no_restart:
+        tr.eject()
+        print("The change takes effect at the next restart.")
+    else:
+        tr.restart()
+
+
 def _remote_install(tr, names):
     """Install a package on the remote Linux computer, picking its package manager
     (names is a {manager: package} dict, or a str for all)."""
@@ -1711,6 +1798,12 @@ def main():
     sp.add_argument("--ipsw", type=Path, help="optional cached Apple IPSW (downloads automatically)")
     sp.add_argument("--revision", choices=["2012", "2015"], required=True)
     sp = sub.add_parser("build");  sp.add_argument("targets", nargs="*")
+    sp = sub.add_parser("extension", help="build, install or remove a resident extension")
+    sp.add_argument("operation", choices=["build", "install", "remove"])
+    sp.add_argument("target", help="build/install: an extension folder (anywhere), a name under "
+                    "system/extensions/, or a built .hbapp; remove: the installed name")
+    sp.add_argument("--no-restart", action="store_true",
+                    help="eject instead of restarting; the change takes effect at the next boot")
     sp = sub.add_parser("package", help="build a standalone prebuilt app ZIP (no device needed)")
     sp.add_argument("target")
     sp.add_argument("--output", type=Path, help="ZIP destination (default: build/packages/APP.zip)")
@@ -1753,6 +1846,8 @@ def main():
         return
     if args.cmd == "setup":
         cmd_setup(args); return
+    if args.cmd == "extension" and args.operation == "build":
+        _extension_slot(args.target); return
     if args.cmd == "new":
         cmd_new(args); return
 
@@ -1764,6 +1859,8 @@ def main():
         cmd_install(args, tr)
     elif args.cmd in ("deps", "bootstrap"):
         cmd_bootstrap(args, tr)
+    elif args.cmd == "extension":
+        cmd_extension(args, tr)
     elif args.cmd == "run":
         cmd_run(args, tr)
     elif args.cmd == "peek":

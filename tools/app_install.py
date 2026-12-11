@@ -261,3 +261,86 @@ def install(staged, target, backup_root, resident=None, retired=()):
             except OSError:
                 pass
     return total, backup
+
+
+# ---- resident extensions (sdk/hb_extension.h) --------------------------------
+
+EXTENSION_DIR = Path('Library/Extensions')
+EXTENSION_GUARD = 'starting'    # HB_EXTENSION_GUARD_PATH
+EXTENSION_OFF = 'disabled'      # HB_EXTENSION_OFF_PATH
+EXTENSION_MAX = 4               # HB_EXTENSION_MAX
+EXTENSION_NAME_MAX = 47         # HB_EXTENSION_NAME_MAX, including '.hbapp'
+EXTENSION_NAME_CHARS = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-')
+
+
+def extension_filename(name):
+    """'<name>.hbapp' for an extension name, or ValueError if the resident would
+    not load it (too long, hidden, or not a plain file name)."""
+    if name.endswith('.hbapp'):
+        name = name[:-len('.hbapp')]
+    filename = name + '.hbapp'
+    if not name or any(c not in EXTENSION_NAME_CHARS for c in name) or len(filename) > EXTENSION_NAME_MAX:
+        raise ValueError('invalid extension name: ' + repr(name))
+    return filename
+
+
+def installed_extensions(volume):
+    """The extension files on a volume, in the order the resident loads them."""
+    folder = Path(volume) / EXTENSION_DIR
+    if not folder.is_dir():
+        return []
+    return sorted((p.name for p in folder.iterdir()
+                   if p.is_file() and p.name.endswith('.hbapp') and not p.name.startswith('.')),
+                  key=lambda n: n.encode())
+
+
+def _clear_extension_guard(folder):
+    # A boot that died while loading extensions leaves the guard behind and every
+    # later boot skips extensions until it is removed. Changing the installed set
+    # is the user's answer to that, so both install and remove clear it.
+    (folder / EXTENSION_GUARD).unlink(missing_ok=True)
+
+
+def install_extension(slot, volume, name=None):
+    """Copy a wrapped extension slot to /Library/Extensions/<name>.hbapp.
+
+    The file is checked as the resident will check it, written under a hidden
+    temporary name the resident ignores, read back, and renamed into place, so
+    an interrupted copy never leaves a partial extension. `name` defaults to the
+    slot's own file name. Returns the extension files now installed, in load
+    order.
+    """
+    from wrap_resident_slot import validate_slot
+    slot = Path(slot)
+    data = slot.read_bytes()
+    validate_slot(data)
+    filename = extension_filename(name or slot.name)
+    volume = Path(volume)
+    folder = volume / EXTENSION_DIR
+    for current in (volume / 'Library', folder, folder / filename):
+        if current.is_symlink():
+            raise ValueError('symlink in install target: ' + str(current))
+    if (folder / filename).exists() and not (folder / filename).is_file():
+        raise ValueError('install target is not a file: ' + str(folder / filename))
+    atomic_write(folder / filename, data)
+    _clear_extension_guard(folder)
+    return installed_extensions(volume)
+
+
+def remove_extension(volume, name):
+    """Delete /Library/Extensions/<name>.hbapp. Returns whether it was there.
+
+    The guard file is removed either way, so removing an extension that stopped
+    a boot also re-enables the others.
+    """
+    filename = extension_filename(name)
+    folder = Path(volume) / EXTENSION_DIR
+    if folder.is_symlink() or (folder / filename).is_symlink():
+        raise ValueError('symlink in install target: ' + str(folder / filename))
+    path = folder / filename
+    existed = path.is_file()
+    if existed:
+        path.unlink()
+    if folder.is_dir():
+        _clear_extension_guard(folder)
+    return existed
