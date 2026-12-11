@@ -197,6 +197,30 @@ if (st.phase == HB_BT_OPEN) {
 
 The link closes a few seconds after your app stops calling the API. Firmware 1.1.2 only. The firmware routines it builds on were found by [n7airpods](https://github.com/danfragoso/n7airpods); [OpenSCQ30 for iPod nano](https://github.com/KawashiroDev/openscq30-nano) (Soundcore headphones) uses it.
 
+### Resident extensions
+
+An app's code is unloaded when you leave it. Some code has to stay: a Bluetooth channel whose callbacks the firmware keeps calling, or a hook on a firmware function. A resident extension is that code, installed on its own instead of in a modified `resident.hbapp`. The contract is [`sdk/hb_extension.h`](sdk/hb_extension.h); [`system/extensions/counter`](system/extensions/counter) is a small example to copy, and [`apps/ext_counter`](apps/ext_counter) is an app that reads it.
+
+Extensions live in `/Library/Extensions/<name>.hbapp`, at most four. Once per boot, on the first Home action and after its own firmware fixes, the resident loads each one (after the same checksum, ABI and firmware checks as its own image), calls its entry, and from then on calls its `poll` at the top of every Home action. An app finds an extension's state with `hb_extension_find(id)`. An extension is never unloaded.
+
+Two files in that folder control loading:
+
+- **`disabled`**: if it exists, no extension is loaded. It is yours to create and delete; nothing else touches it.
+- **`starting`**: the resident writes it before it loads the first extension and deletes it after they have all started. If a boot dies in between, the file stays, and the next boots start without extensions instead of failing the same way. Installing or removing an extension deletes it.
+
+Build and install the example, then open Ext Counter:
+
+```sh
+./start extension build counter        # builds system/extensions/counter, no device writes
+./start extension install counter      # copies it to /Library/Extensions/ and restarts the iPod
+./start install ext_counter
+./start extension remove counter
+```
+
+An extension in its own project includes `sdk/hb_app.mk` with `EXTENSION := 1`; `./start extension install /path/to/it` builds and installs it. If its `Makefile` lists its own `SDK_SRCS_ONLY` and it calls the `hb_silver_patch_function_*` functions, add `sdk/hb_reloc.c` to that list: they need `hb_icache_invalidate`. Like every relocatable image, an extension's image is rounded up to a 4 KB boundary, so even a tiny one takes 4 KB of the resident's heap for the whole boot.
+
+**An extension has the resident's full privileges.** It runs inside the resident, can patch any firmware function, and can crash the iPod at every boot (the `starting` file is what stops that). The checksum only catches a damaged file; it does not say who wrote it. Install only extensions whose source you trust. `/Library/disabled` turns off the resident and with it every extension.
+
 ### Run a one-off harness
 
 `apps/` are Home Screen surface apps. For low-level bring-up there are standalone probes under `harnesses/` (button, touch, brightness, filesystem, and font tests) that are built and SCSI-exec'd once, without a Home Screen install:

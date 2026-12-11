@@ -45,6 +45,7 @@
 #include "hb_sysfx.h"
 #include "hb_net.h"
 #include "hb_tether.h"
+#include "ext_registry.h"
 
 /* ---- netd: Bluetooth tethering daemon (system/netd) -------------------------
  * Loaded from /Library/netd.hbapp the first time an app asks for networking and
@@ -164,6 +165,100 @@ static const hb_net_api_t *hb_net_get(void)
     hb_trace_log("NETDOK  ", (uint32_t)(uintptr_t)base, span);
     s_net_api = api;
     return api;
+}
+
+/* ---- Resident extensions (sdk/hb_extension.h) --------------------------------
+ * The images in /Library/Extensions, loaded once per boot by ext_load_all() from
+ * the first Home dispatch, after our own firmware fixes. Like netd, an extension
+ * keeps its memory for the rest of the boot: its hooks and callbacks may point
+ * into it. The "Loading" section of hb_extension.h is the specification;
+ * ext_registry.c holds the part that needs no firmware (which names, the registry).
+ * Runs on the UI task. */
+static ext_registry_t s_ext;
+static ext_names_t s_ext_names;
+static hb_extension_host_t s_ext_host;      /* an extension may keep the pointer */
+
+static void *ext_find(uint32_t id)
+{
+    return ext_registry_find(&s_ext, id);
+}
+
+/* Load one image and register the descriptor its entry returns. A file that
+ * fails the checked load runs no code and is freed by the loader; once an entry
+ * has run, its memory is kept whatever it returned. */
+static void ext_load_one(const char *name, uint32_t index)
+{
+    char path[sizeof HB_EXTENSION_DIR + HB_EXTENSION_NAME_MAX + 1u];
+    const char *dir = HB_EXTENSION_DIR;
+    uint32_t n = 0;
+    while (*dir) path[n++] = *dir++;
+    path[n++] = '/';
+    while (*name) path[n++] = *name++;      /* ext_names_add kept it short enough */
+    path[n] = 0;
+
+    void *arena = 0;
+    uint8_t *base = 0;
+    uint32_t len = 0, span = 0, image = 0, version = 0;
+    void *entry = hb_reloc_load_file_checked_at(path, 0, &arena, &len, &base, &span,
+                                                &image, &version);
+    if (!entry) {
+        hb_trace_log("EXTSKIP ", hb_reloc_file_status(), index);
+        return;
+    }
+    /* Logged before the entry runs, so a crash inside it names the image. */
+    hb_trace_log("EXTLOAD ", (uint32_t)(uintptr_t)base, span);
+    const hb_extension_t *ext = ((hb_extension_entry_t)entry)(&s_ext_host);
+    int why = ext_registry_add(&s_ext, ext);
+    if (why != EXT_REG_OK)
+        hb_trace_log("EXTBAD  ", (uint32_t)(uintptr_t)ext, (uint32_t)why);
+    else
+        hb_trace_log("EXTREG  ", s_ext.ext[s_ext.count - 1u].id, index);
+}
+
+static void ext_load_all(hb_shared_t *shared, uint32_t resident_version)
+{
+    /* No folder, the usual case: no further file access and nothing written. */
+    if (!hb_fs_is_dir(HB_EXTENSION_DIR))
+        return;
+    if (hb_fs_exists(HB_EXTENSION_OFF_PATH)) {
+        hb_trace_log("EXTOFF  ", 0, 0);
+        return;
+    }
+    if (hb_fs_exists(HB_EXTENSION_GUARD_PATH)) {
+        hb_trace_log("EXTGUARD", 0, 0);       /* a previous boot died loading them */
+        return;
+    }
+
+    /* One byte longer than any acceptable name, so a longer one arrives
+     * truncated to a length that ext_name_ok still refuses. */
+    hb_dir_t dir;
+    char name[HB_EXTENSION_NAME_MAX + 2u];
+    bool is_dir = false;
+    hb_fs_dir_open(&dir, HB_EXTENSION_DIR, false);
+    while (hb_fs_dir_next(&dir, name, sizeof name, &is_dir))
+        if (!is_dir)
+            ext_names_add(&s_ext_names, name);
+    hb_fs_dir_close(&dir);
+    hb_trace_log("EXTLIST ", s_ext_names.count, s_ext_names.dropped);
+    if (!s_ext_names.count)
+        return;
+
+    /* Without a guard on disk a crashing extension would crash every boot, so
+     * none is loaded if it cannot be written. */
+    if (!hb_fs_write(HB_EXTENSION_GUARD_PATH, "loading\n", 8u)) {
+        hb_trace_log("EXTNOGRD", 0, 0);
+        return;
+    }
+    s_ext_host.magic = HB_EXTENSION_HOST_MAGIC;
+    s_ext_host.version = HB_EXTENSION_HOST_VERSION;
+    s_ext_host.size = sizeof s_ext_host;
+    s_ext_host.shared = shared;
+    s_ext_host.resident_version = resident_version;
+    for (uint32_t i = 0; i < s_ext_names.count; i++)
+        ext_load_one(s_ext_names.name[i], i);
+    ext_registry_poll(&s_ext);
+    bool removed = hb_fs_remove(HB_EXTENSION_GUARD_PATH);
+    hb_trace_log("EXTDONE ", s_ext.count, (uint32_t)removed);
 }
 
 #define HB_MAX_APPS 64   /* registrar arrays + pagination cap (6/page x 10 pages) */
@@ -1788,6 +1883,8 @@ static int action_hook(void *self, const char *name, void *msg)
     /* Bluetooth serial link upkeep (hb_bt.h). This dispatch hook is the context n7airpods proved
      * safe for L2CAP work. Cheap when idle; opens nothing until an app asks. */
     bt_serial_poll();
+    /* Resident extensions' upkeep (hb_extension.h). Empty until (2) loads them. */
+    ext_registry_poll(&s_ext);
 
     /* (2) Once per boot: build every forwarding trampoline (in our .bss) from
      * the verified 39A10023 stock prologue, then point the firmware entry at our
@@ -1851,6 +1948,9 @@ static int action_hook(void *self, const char *name, void *msg)
         save_last_trace();
         int earpods_fix = hb_earpods_fix();
         hb_trace_log("EARPODS ", (uint32_t)earpods_fix, 0);
+
+        /* Extensions come last, so their hooks see the firmware as ours left it. */
+        ext_load_all(&s_shared, s_resident_version);
     }
 
     /* (3) Once per boot: register every app from the on-disk .app PACK. The pack
@@ -2981,6 +3081,8 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
     bt_serial_init();
     s_shared.bt.get   = bt_serial_api;
     s_shared.bt.magic = HB_BT_SLOT_MAGIC;
+    s_shared.ext.find  = ext_find;      /* NULL for every id until action_hook loads them */
+    s_shared.ext.magic = HB_EXTENSION_SLOT_MAGIC;
     hb_shared = &s_shared;
 
     /* Find the previous boot's ring (DRAM survives a panic reboot) before our
