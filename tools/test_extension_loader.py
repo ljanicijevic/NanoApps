@@ -14,10 +14,11 @@ import subprocess
 import sys
 import unittest
 
-from unicorn.arm_const import UC_ARM_REG_R0
+from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1,
+                               UC_ARM_REG_R2, UC_ARM_REG_R3)
 from arm_elf import ROOT, symbols
 from runtime_compat import ABI, FIRMWARE
-from test_untether import ChainMachine, hrl_info
+from test_untether import SLOT, ChainMachine, hrl_info
 from wrap_resident_slot import VERSION_MAGIC, fnv1a32, wrap_slot
 
 COUNTER = ROOT / 'system/extensions/counter'
@@ -58,8 +59,13 @@ def build(path):
 
 
 class LoaderMachine(ChainMachine):
-    """The real chain, recording each guard write and removal with the trace and
-    registry as they were at that moment."""
+    """The real chain. Records each file event in order, with the trace and the
+    registered extensions' state as they were at that moment, and can nest a Home
+    dispatch inside a chosen call, the way a dispatch can arrive while file I/O
+    or an extension's entry yields on the device."""
+
+    NESTED_RET = 0x08d10000      # mapped, never executed: intercepted on arrival
+    NESTED_NAME = 0x08d00200
 
     def __init__(self, extensions=None, directory=True):
         super().__init__(real_resident=True)
@@ -70,16 +76,56 @@ class LoaderMachine(ChainMachine):
         for name, data in (extensions or {}).items():
             self.files[f'{DIR}/{name}'] = data
         self.fs_events = []
+        self.dir_calls = []
+        self.fail_guard_write = False
+        self.failing_removes = 0
+        self.nest_when = None          # predicate(what, address) -> nest a dispatch here
+        self.nested = []               # (result, trace) of each nested dispatch
+        self.uc.mem_write(self.NESTED_NAME, b'TestAction\0')
+        self.extra_handlers[self.NESTED_RET] = self.nested_returned
+        self.dir_fns = {self.res_addr(f'hb_fs_dir_{n}'): n for n in ('open', 'close')}
 
     def on_call(self, uc, address, size, data):
         what = self.handlers.get(address)
+        if address == self.res_addr('hb_trace_log'):
+            what = 'trace:' + bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R0), 8)).decode(errors='replace')
+        if self.nest_when and self.nest_when(what, self.string(uc.reg_read(UC_ARM_REG_R0))
+                                             if what in ('write', 'size', 'read') else None):
+            self.nest_when = None
+            return self.nest(uc, address)
+        if address in self.dir_fns:      # ('open', path) or ('close',); the catalog lists /Apps too
+            fn = self.dir_fns[address]
+            self.dir_calls.append((fn, self.string(uc.reg_read(UC_ARM_REG_R1))) if fn == 'open' else (fn,))
         path = None
         if what in ('write', 'remove'):
             path = self.string(uc.reg_read(UC_ARM_REG_R0))
-            self.fs_events.append((what, path, self.trace(), self.registry()))
+            self.fs_events.append((what, path, self.trace(), self.states()))
+            if path == GUARD and what == 'write' and self.fail_guard_write:
+                self.files[path] = b''         # created at open, then the append failed
+                return self.ret(0)
+            if path == GUARD and what == 'remove' and self.failing_removes:
+                self.failing_removes -= 1
+                return self.ret(0)
         super().on_call(uc, address, size, data)
         if what == 'write':
             self.files[path] = self.written_files[path]
+
+    def nest(self, uc, address):
+        """Run a Home dispatch now, then resume the interrupted call at `address`."""
+        regs = (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_LR)
+        self.resume = (address, [(r, uc.reg_read(r)) for r in regs])
+        uc.reg_write(UC_ARM_REG_R0, 0x1111)
+        uc.reg_write(UC_ARM_REG_R1, self.NESTED_NAME)
+        uc.reg_write(UC_ARM_REG_R2, 0)
+        uc.reg_write(UC_ARM_REG_LR, self.NESTED_RET | 1)
+        uc.reg_write(UC_ARM_REG_PC, self.word(SLOT))
+
+    def nested_returned(self, uc):
+        self.nested.append((uc.reg_read(UC_ARM_REG_R0), self.trace()))
+        address, regs = self.resume
+        for r, v in regs:
+            uc.reg_write(r, v)
+        uc.reg_write(UC_ARM_REG_PC, address | 1)
 
     def boot(self):
         self.arm()
@@ -88,7 +134,7 @@ class LoaderMachine(ChainMachine):
 
     def dispatch_named(self, name):
         self.uc.mem_write(0x08d00100, name.encode() + b'\0')
-        return self.call(self.word(0x087CBB6C), (0x1111, 0x08d00100, 0))
+        return self.call(self.word(SLOT), (0x1111, 0x08d00100, 0))
 
     def trace(self):
         ring = self.res_addr('s_trace_ring')
@@ -100,6 +146,9 @@ class LoaderMachine(ChainMachine):
             out.append((tag.decode().rstrip(), v1, v2))
         return out
 
+    def tags(self):
+        return [t for t, *_ in self.trace()]
+
     def tagged(self, tag):
         return [(v1, v2) for t, v1, v2 in self.trace() if t == tag]
 
@@ -109,6 +158,11 @@ class LoaderMachine(ChainMachine):
         count = self.word(base + 12 * MAX)
         return [struct.unpack('<3I', bytes(self.uc.mem_read(base + 12 * i, 12)))
                 for i in range(min(count, MAX))]
+
+    def states(self):
+        """{id: first four words of its state} for each registered extension."""
+        return {i: struct.unpack('<4I', bytes(self.uc.mem_read(state, 16)))
+                for i, _poll, state in self.registry()}
 
     def find(self, ident):
         """hb_extension_find(ident), the way an app reaches it: through the slot."""
@@ -187,7 +241,18 @@ class ExtensionLoaderTests(unittest.TestCase):
         self.assertEqual(span, hrl_info(self.counter_hrl)[2])
         self.assertIn(base, m.live_allocs)
         self.assertEqual(m.tagged('EXTREG'), [(CNTR, 0)])
-        self.assertEqual(m.tagged('EXTDONE'), [(1, 1)])
+        self.assertEqual(m.tagged('EXTDONE'), [(1, 0)])
+        self.assertEqual(m.tagged('EXTGRDRM'), [(1, 0)])
+        # After every fix and patch of the resident's, before app registration.
+        tags = m.tags()
+        self.assertLess(tags.index('EARPODS'), tags.index('EXTLIST'))
+        self.assertLess(max(tags.index(t) for t in ('BTFIX', 'DOCKFIX', 'GRPATCH', 'PTPATCH',
+                                                    'SHOTPCH', 'DTTSPCH', 'BATTPCH')),
+                        tags.index('EXTLIST'))
+        self.assertLess(tags.index('EXTGRDRM'), tags.index('APPLOAD'))
+        # The folder was listed once, and every listing was closed.
+        self.assertEqual(m.dir_calls.count(('open', DIR)), 1)
+        self.assertEqual(m.dir_calls[m.dir_calls.index(('open', DIR)) + 1], ('close',))
         # The counter's own trace entry shows its entry got the resident's version.
         [(calls, version)] = m.tagged('EXTCNTR')
         self.assertEqual((calls, version), (1, m.word(m.res_addr('s_resident_version'))))
@@ -206,19 +271,97 @@ class ExtensionLoaderTests(unittest.TestCase):
     def test_guard_is_written_before_the_first_entry_and_removed_after_one_poll_pass(self):
         m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1'),
                            'b.hbapp': self.fixture(ident='FIX2')}).boot()
-        (w, wpath, wtrace, wreg), (r, rpath, rtrace, rreg) = m.fs_events
+        (w, wpath, wtrace, wstates), (r, rpath, rtrace, rstates) = m.fs_events
         self.assertEqual((w, wpath, r, rpath), ('write', GUARD, 'remove', GUARD))
+        # Written after the listing, before any entry ran.
         tags = [t for t, *_ in wtrace]
         self.assertIn('EXTLIST', tags)
         self.assertNotIn('EXTLOAD', tags)
         self.assertNotIn('EXTFIX', tags)
-        self.assertEqual(wreg, [])
-        # At removal both are registered and each was polled exactly once.
-        self.assertEqual([ident for ident, *_ in rreg], [ext_id('FIX1'), ext_id('FIX2')])
-        self.assertEqual([t for t, *_ in rtrace].count('EXTREG'), 2)
-        self.assertNotIn('EXTDONE', [t for t, *_ in rtrace])
+        self.assertEqual(wstates, {})
+        # Removed after both entries ran and the poll pass polled each exactly once
+        # (fixture state: magic, entry calls, polls, resident version).
+        self.assertEqual({i: st[1:3] for i, st in rstates.items()},
+                         {ext_id('FIX1'): (1, 1), ext_id('FIX2'): (1, 1)})
+        tags = [t for t, *_ in rtrace]
+        self.assertEqual(tags.count('EXTREG'), 2)
+        self.assertEqual(tags[-1], 'EXTDONE')
         a, b = self.loaded(m)
         self.assertEqual([self.fixture_state(m, x) for x in (a, b)], [(1, 1), (1, 1)])
+
+    def test_failed_guard_write_loads_nothing_and_leaves_no_guard(self):
+        m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1')})
+        m.fail_guard_write = True
+        m.boot()
+        self.assertEqual(m.tagged('EXTNOGRD'), [(1, 0)])
+        self.assertEqual(self.loaded(m), [])
+        self.assertEqual(m.tagged('EXTFIX'), [])
+        self.assertEqual(m.registry(), [])
+        self.assertNotIn(GUARD, m.files)
+        self.assertEqual([(w, p) for w, p, *_ in m.fs_events], [('write', GUARD), ('remove', GUARD)])
+
+    def test_failed_guard_removal_is_retried_on_later_dispatches(self):
+        m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1')})
+        m.failing_removes = 1
+        m.boot()
+        self.assertIn(GUARD, m.files)
+        self.assertEqual(m.tagged('EXTGRDRM'), [])
+        m.dispatch()
+        self.assertNotIn(GUARD, m.files)
+        self.assertEqual(m.tagged('EXTGRDRM'), [(1, 0)])
+        m.dispatch()
+        self.assertEqual([w for w, *_ in m.fs_events], ['write', 'remove', 'remove'])
+
+    def test_guard_removal_gives_up_after_three_tries(self):
+        m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1')})
+        m.failing_removes = 10
+        m.boot()
+        for _ in range(4):
+            m.dispatch()
+        self.assertEqual([w for w, *_ in m.fs_events], ['write'] + ['remove'] * 3)
+        self.assertEqual(m.tagged('EXTGRDRM'), [(0, 0)])
+        self.assertIn(GUARD, m.files)
+
+    def assert_nested_dispatch_went_to_stock(self, m):
+        [(result, trace)] = m.nested
+        self.assertEqual(result, 0x1234)                       # the stock handler's
+        self.assertIn(('stock', (0x1111, m.NESTED_NAME, 0)), m.calls)
+        self.assertNotIn('APPLOAD', [t for t, *_ in trace])
+        tags = m.tags()
+        self.assertLess(tags.index('EXTGRDRM'), tags.index('APPLOAD'))
+        # The boot itself went on as usual.
+        self.assertEqual([i for i, *_ in m.registry()], [ext_id('FIX1'), ext_id('FIX2')])
+        a, b = self.loaded(m)
+        self.assertEqual([self.fixture_state(m, x) for x in (a, b)], [(1, 1), (1, 1)])
+        self.assertNotIn(GUARD, m.files)
+
+    def nested_case(self, when):
+        m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1'),
+                           'b.hbapp': self.fixture(ident='FIX2')})
+        m.nest_when = lambda what, path: when(m, what, path)
+        m.boot()
+        self.assert_nested_dispatch_went_to_stock(m)
+
+    def test_dispatch_nested_in_the_guard_write_goes_to_stock(self):
+        self.nested_case(lambda m, what, path: what == 'write' and path == GUARD)
+
+    def test_dispatch_nested_in_an_image_read_goes_to_stock(self):
+        self.nested_case(lambda m, what, path: what == 'size' and path == f'{DIR}/b.hbapp')
+
+    def test_dispatch_nested_in_an_entry_goes_to_stock(self):
+        # The second entry's trace call, once the first extension is registered: a
+        # poll here would show as a second poll of FIX1.
+        self.nested_case(lambda m, what, path: what == 'trace:EXTFIX  ' and m.registry() != [])
+
+    def test_legacy_slot_without_abi_words_is_skipped_without_running_code(self):
+        legacy = self.fixture_hrl + struct.pack('<I', fnv1a32(self.fixture_hrl))
+        m = LoaderMachine({'a.hbapp': legacy, 'b.hbapp': self.counter()}).boot()
+        [(status, index)] = m.tagged('EXTSKIP')
+        self.assertEqual((status, index), (0x80000000 | len(legacy), 0))
+        self.assertEqual(m.tagged('EXTFIX'), [])
+        self.assertEqual(len(self.loaded(m)), 1)
+        self.assertEqual(len(m.live_allocs), BOOT_BLOCKS + 1)    # its arena was freed
+        self.assertNotEqual(m.find(CNTR), 0)
 
     def test_corrupted_checksum_is_skipped_without_running_code(self):
         bad = bytearray(self.fixture(ident='FIX1'))
@@ -300,6 +443,7 @@ class ExtensionLoaderTests(unittest.TestCase):
         self.assertEqual(m.tagged('EXTOFF'), [(0, 0)])
         self.assert_untouched(m)
         self.assertIn(f'{DIR}/disabled', m.files)
+        self.assertNotIn(('open', DIR), m.dir_calls)           # not even listed
         self.assertEqual(m.find(CNTR), 0)
 
     def test_guard_file_loads_nothing_and_stays(self):
@@ -313,9 +457,12 @@ class ExtensionLoaderTests(unittest.TestCase):
         exts = {'a.hbapp': self.fixture(REGISTER, 'FIX1'), 'b.hbapp': self.fixture(DIE, 'FIX2')}
         m = LoaderMachine(exts)
         m.arm()
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(AssertionError, r'^emulation failed at 0x([0-9a-f]+),') as crash:
             m.dispatch()
         self.assertEqual(len(self.loaded(m)), 2)
+        pc = int(re.match(r'emulation failed at 0x([0-9a-f]+)', str(crash.exception))[1], 16)
+        base, span = m.tagged('EXTLOAD')[1]
+        self.assertTrue(base <= pc < base + span, 'the crash is inside the dying entry')
         self.assertIn(GUARD, m.files)
         # Next boot: same disk, fresh memory.
         disk = {p[len(DIR) + 1:]: d for p, d in m.files.items() if p.startswith(DIR + '/')}

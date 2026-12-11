@@ -177,6 +177,19 @@ static const hb_net_api_t *hb_net_get(void)
 static ext_registry_t s_ext;
 static ext_names_t s_ext_names;
 static hb_extension_host_t s_ext_host;      /* an extension may keep the pointer */
+/* Set while the loader runs. Its file I/O and the entries it calls may yield,
+ * and a Home dispatch nested in there must not start app registration, which
+ * reuses the same static file object (hb_fs.c is not reentrant). action_hook
+ * forwards such a dispatch to stock, as disk_bootstrap does while it loads us. */
+static uint8_t s_ext_busy;
+/* Guard removals still to try. A guard left on disk would make every later boot
+ * start without extensions, so a failed removal is retried on the next few
+ * dispatches. */
+#define EXT_GUARD_TRIES  3u
+static uint8_t s_ext_guard_tries;
+/* EXTSKIP's status for a slot without ABI/firmware words: the file loader accepts
+ * it (version 0), but the contract requires them. Not a file loader step. */
+#define EXT_SKIP_LEGACY  0x80000000u
 
 static void *ext_find(uint32_t id)
 {
@@ -184,8 +197,9 @@ static void *ext_find(uint32_t id)
 }
 
 /* Load one image and register the descriptor its entry returns. A file that
- * fails the checked load runs no code and is freed by the loader; once an entry
- * has run, its memory is kept whatever it returned. */
+ * fails the checks runs no code and its arena is freed; once an entry has run,
+ * its memory is kept whatever it returned. */
+__attribute__((noinline))
 static void ext_load_one(const char *name, uint32_t index)
 {
     char path[sizeof HB_EXTENSION_DIR + HB_EXTENSION_NAME_MAX + 1u];
@@ -205,6 +219,11 @@ static void ext_load_one(const char *name, uint32_t index)
         hb_trace_log("EXTSKIP ", hb_reloc_file_status(), index);
         return;
     }
+    if (!version) {
+        hb_os_free(arena);
+        hb_trace_log("EXTSKIP ", EXT_SKIP_LEGACY | (len & 0x00ffffffu), index);
+        return;
+    }
     /* Logged before the entry runs, so a crash inside it names the image. */
     hb_trace_log("EXTLOAD ", (uint32_t)(uintptr_t)base, span);
     const hb_extension_t *ext = ((hb_extension_entry_t)entry)(&s_ext_host);
@@ -215,9 +234,20 @@ static void ext_load_one(const char *name, uint32_t index)
         hb_trace_log("EXTREG  ", s_ext.ext[s_ext.count - 1u].id, index);
 }
 
+/* One try at removing the guard; traces the outcome once there is one. */
+static void ext_remove_guard(void)
+{
+    int removed = hb_fs_remove(HB_EXTENSION_GUARD_PATH);
+    s_ext_guard_tries = removed ? 0u : (uint8_t)(s_ext_guard_tries - 1u);
+    if (!s_ext_guard_tries)
+        hb_trace_log("EXTGRDRM", (uint32_t)removed, 0);
+}
+
+/* Out of line, so its locals are not in action_hook's frame on every dispatch. */
+__attribute__((noinline))
 static void ext_load_all(hb_shared_t *shared, uint32_t resident_version)
 {
-    /* No folder, the usual case: no further file access and nothing written. */
+    /* No folder, the usual case: one file-system call and nothing written. */
     if (!hb_fs_is_dir(HB_EXTENSION_DIR))
         return;
     if (hb_fs_exists(HB_EXTENSION_OFF_PATH)) {
@@ -234,19 +264,21 @@ static void ext_load_all(hb_shared_t *shared, uint32_t resident_version)
     hb_dir_t dir;
     char name[HB_EXTENSION_NAME_MAX + 2u];
     bool is_dir = false;
-    hb_fs_dir_open(&dir, HB_EXTENSION_DIR, false);
-    while (hb_fs_dir_next(&dir, name, sizeof name, &is_dir))
-        if (!is_dir)
-            ext_names_add(&s_ext_names, name);
-    hb_fs_dir_close(&dir);
+    if (hb_fs_dir_open(&dir, HB_EXTENSION_DIR, false)) {
+        while (hb_fs_dir_next(&dir, name, sizeof name, &is_dir))
+            if (!is_dir)
+                ext_names_add(&s_ext_names, name);
+        hb_fs_dir_close(&dir);
+    }
     hb_trace_log("EXTLIST ", s_ext_names.count, s_ext_names.dropped);
     if (!s_ext_names.count)
         return;
 
     /* Without a guard on disk a crashing extension would crash every boot, so
-     * none is loaded if it cannot be written. */
+     * none is loaded if it cannot be written. A failed write can still leave the
+     * file created and empty, and that would turn extensions off for good. */
     if (!hb_fs_write(HB_EXTENSION_GUARD_PATH, "loading\n", 8u)) {
-        hb_trace_log("EXTNOGRD", 0, 0);
+        hb_trace_log("EXTNOGRD", (uint32_t)hb_fs_remove(HB_EXTENSION_GUARD_PATH), 0);
         return;
     }
     s_ext_host.magic = HB_EXTENSION_HOST_MAGIC;
@@ -257,8 +289,9 @@ static void ext_load_all(hb_shared_t *shared, uint32_t resident_version)
     for (uint32_t i = 0; i < s_ext_names.count; i++)
         ext_load_one(s_ext_names.name[i], i);
     ext_registry_poll(&s_ext);
-    bool removed = hb_fs_remove(HB_EXTENSION_GUARD_PATH);
-    hb_trace_log("EXTDONE ", s_ext.count, (uint32_t)removed);
+    hb_trace_log("EXTDONE ", s_ext.count, 0);
+    s_ext_guard_tries = EXT_GUARD_TRIES;
+    ext_remove_guard();
 }
 
 #define HB_MAX_APPS 64   /* registrar arrays + pagination cap (6/page x 10 pages) */
@@ -1882,9 +1915,17 @@ static int action_hook(void *self, const char *name, void *msg)
 {
     /* Bluetooth serial link upkeep (hb_bt.h). This dispatch hook is the context n7airpods proved
      * safe for L2CAP work. Cheap when idle; opens nothing until an app asks. */
+    /* A dispatch nested inside the extension loader goes to stock: see s_ext_busy. */
+    if (s_ext_busy)
+        return ((dispatch_t)HB_SILVER_HOME_DISPATCH_ORIG)(self, name, msg);
     bt_serial_poll();
     /* Resident extensions' upkeep (hb_extension.h). Empty until (2) loads them. */
     ext_registry_poll(&s_ext);
+    if (s_ext_guard_tries) {
+        s_ext_busy = 1;
+        ext_remove_guard();
+        s_ext_busy = 0;
+    }
 
     /* (2) Once per boot: build every forwarding trampoline (in our .bss) from
      * the verified 39A10023 stock prologue, then point the firmware entry at our
@@ -1950,7 +1991,9 @@ static int action_hook(void *self, const char *name, void *msg)
         hb_trace_log("EARPODS ", (uint32_t)earpods_fix, 0);
 
         /* Extensions come last, so their hooks see the firmware as ours left it. */
+        s_ext_busy = 1;
         ext_load_all(&s_shared, s_resident_version);
+        s_ext_busy = 0;
     }
 
     /* (3) Once per boot: register every app from the on-disk .app PACK. The pack
