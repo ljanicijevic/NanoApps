@@ -206,7 +206,7 @@ Extensions live in `/Library/Extensions/<name>.hbapp`, at most four. Once per bo
 Two files in that folder control loading:
 
 - **`disabled`**: if it exists, no extension is loaded. It is yours to create and delete; nothing else touches it.
-- **`starting`**: the resident writes it before it loads the first extension and deletes it after they have all started. If a boot dies in between, the file stays, and the next boots start without extensions instead of failing the same way. Installing or removing an extension deletes it.
+- **`starting`**: the resident writes it before it loads the first extension and deletes it after every extension's entry and first `poll` have run. If a boot dies in between, the file stays, and the next boots start without extensions instead of failing the same way. Installing or removing an extension deletes it. It does not cover a crash after that, in a later `poll` or in a hook.
 
 Build and install the example, then open Ext Counter:
 
@@ -217,9 +217,9 @@ Build and install the example, then open Ext Counter:
 ./start extension remove counter
 ```
 
-An extension in its own project includes `sdk/hb_app.mk` with `EXTENSION := 1`; `./start extension install /path/to/it` builds and installs it. If its `Makefile` lists its own `SDK_SRCS_ONLY` and it calls the `hb_silver_patch_function_*` functions, add `sdk/hb_reloc.c` to that list: they need `hb_icache_invalidate`. Like every relocatable image, an extension's image is rounded up to a 4 KB boundary, so even a tiny one takes 4 KB of the resident's heap for the whole boot.
+An extension in its own project includes `sdk/hb_app.mk` with `EXTENSION := 1`; `./start extension install /path/to/it` builds and installs it. If its `Makefile` lists its own `SDK_SRCS_ONLY` and it calls the `hb_silver_patch_function_*` functions, add `sdk/hb_reloc.c` to that list: they need `hb_icache_invalidate`. Like every relocatable image, an extension's image is rounded up to a 4 KB boundary, so even a tiny one takes 4 KB of the OS heap for the whole boot.
 
-**An extension has the resident's full privileges.** It runs inside the resident, can patch any firmware function, and can crash the iPod at every boot (the `starting` file is what stops that). The checksum only catches a damaged file; it does not say who wrote it. Install only extensions whose source you trust. `/Library/disabled` turns off the resident and with it every extension.
+**An extension has the resident's full privileges.** It runs inside the resident, can patch any firmware function, and can crash the iPod at every boot. The `starting` file only stops that for a crash in its entry or first `poll`; for a later crash, create `/Library/Extensions/disabled` or delete the extension in disk mode. The checksum only catches a damaged file; it does not say who wrote it. Install only extensions whose source you trust. `/Library/disabled` turns off the resident and with it every extension.
 
 ### Run a one-off harness
 
