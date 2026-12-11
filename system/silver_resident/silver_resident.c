@@ -182,16 +182,9 @@ static hb_extension_host_t s_ext_host;      /* an extension may keep the pointer
  * reuses the same static file object (hb_fs.c is not reentrant). action_hook
  * forwards such a dispatch to stock, as disk_bootstrap does while it loads us. */
 static uint8_t s_ext_busy;
-/* Dispatches forwarded to stock while busy (saturating): EXTDONE and EXTGRDRM
- * log it, so a device trace shows whether nested dispatches really happen. */
+/* Dispatches forwarded to stock while busy (saturating): EXTDONE logs it, so a
+ * device trace shows whether nested dispatches really happen. */
 static uint32_t s_ext_forwarded;
-/* One of them was HandleGotoMainScreen, whose app refresh action_hook still owes. */
-static uint8_t s_ext_held_goto_main;
-/* Guard removals still to try. A guard left on disk would make every later boot
- * start without extensions, so a failed removal is retried on the next few
- * dispatches. */
-#define EXT_GUARD_TRIES  3u
-static uint8_t s_ext_guard_tries;
 /* EXTSKIP's status for a slot without ABI/firmware words: the file loader accepts
  * it (version 0), but the contract requires them. Not a file loader step. */
 #define EXT_SKIP_LEGACY  0x80000000u
@@ -237,15 +230,6 @@ static void ext_load_one(const char *name, uint32_t index)
         hb_trace_log("EXTBAD  ", (uint32_t)(uintptr_t)ext, (uint32_t)why);
     else
         hb_trace_log("EXTREG  ", s_ext.ext[s_ext.count - 1u].id, index);
-}
-
-/* One try at removing the guard; traces the outcome once there is one. */
-static void ext_remove_guard(void)
-{
-    int removed = hb_fs_remove(HB_EXTENSION_GUARD_PATH);
-    s_ext_guard_tries = removed ? 0u : (uint8_t)(s_ext_guard_tries - 1u);
-    if (!s_ext_guard_tries)
-        hb_trace_log("EXTGRDRM", (uint32_t)removed, s_ext_forwarded);
 }
 
 /* Out of line, so its locals are not in action_hook's frame on every dispatch. */
@@ -295,8 +279,12 @@ static void ext_load_all(hb_shared_t *shared, uint32_t resident_version)
         ext_load_one(s_ext_names.name[i], i);
     ext_registry_poll(&s_ext);
     hb_trace_log("EXTDONE ", s_ext.count, s_ext_forwarded);
-    s_ext_guard_tries = EXT_GUARD_TRIES;
-    ext_remove_guard();
+    /* One immediate second try. If both fail the guard stays, and the next boot
+     * starts without extensions: the safe direction. EXTGRDRM 0 says why, and
+     * installing or removing an extension clears the guard. */
+    bool removed = hb_fs_remove(HB_EXTENSION_GUARD_PATH) ||
+                   hb_fs_remove(HB_EXTENSION_GUARD_PATH);
+    hb_trace_log("EXTGRDRM", (uint32_t)removed, 0);
 }
 
 #define HB_MAX_APPS 64   /* registrar arrays + pagination cap (6/page x 10 pages) */
@@ -1923,11 +1911,6 @@ static int action_hook(void *self, const char *name, void *msg)
     if (s_ext_busy) {
         if (s_ext_forwarded != 0xffffffffu)
             s_ext_forwarded++;
-        if (name) {
-            const char *p = name, *want = "HandleGotoMainScreen";
-            while (*want && *want == *p) { want++; p++; }
-            if (!*want && !*p) s_ext_held_goto_main = 1;
-        }
         return ((dispatch_t)HB_SILVER_HOME_DISPATCH_ORIG)(self, name, msg);
     }
 
@@ -1936,17 +1919,6 @@ static int action_hook(void *self, const char *name, void *msg)
     bt_serial_poll();
     /* Resident extensions' upkeep (hb_extension.h). Empty until (2) loads them. */
     ext_registry_poll(&s_ext);
-    /* Retry a failed guard removal, but not from a dispatch nested in our own
-     * registration or refresh I/O (s_refreshing covers both). A Home return
-     * that arrived during the removal gets the refresh it would have had. */
-    if (s_ext_guard_tries && !s_refreshing) {
-        s_ext_busy = 1;
-        ext_remove_guard();
-        s_ext_busy = 0;
-        if (s_ext_held_goto_main && s_apps_loaded)
-            hb_schedule_app_refresh(self);
-        s_ext_held_goto_main = 0;
-    }
 
     /* (2) Once per boot: build every forwarding trampoline (in our .bss) from
      * the verified 39A10023 stock prologue, then point the firmware entry at our
@@ -2015,7 +1987,6 @@ static int action_hook(void *self, const char *name, void *msg)
         s_ext_busy = 1;
         ext_load_all(&s_shared, s_resident_version);
         s_ext_busy = 0;
-        s_ext_held_goto_main = 0;  /* block (3) below registers the apps anyway */
     }
 
     /* (3) Once per boot: register every app from the on-disk .app PACK. The pack

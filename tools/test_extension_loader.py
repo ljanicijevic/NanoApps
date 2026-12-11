@@ -80,7 +80,7 @@ class LoaderMachine(ChainMachine):
         self.fail_guard_write = False
         self.failing_removes = 0
         self.nest_when = None          # predicate(what, path) -> nest a dispatch here
-        self.nest_name = 'TestAction'
+        self.uc.mem_write(self.NESTED_NAME, b'TestAction\0')
         self.nested = []               # (result, trace, calls made inside) per nested dispatch
         self.extra_handlers[self.NESTED_RET] = self.nested_returned
         self.dir_fns = {self.res_addr(f'hb_fs_dir_{n}'): n for n in ('open', 'close')}
@@ -117,7 +117,6 @@ class LoaderMachine(ChainMachine):
         """Run a Home dispatch now, then resume the interrupted call at `address`."""
         regs = (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_LR)
         self.resume = (address, [(r, uc.reg_read(r)) for r in regs], len(self.calls))
-        uc.mem_write(self.NESTED_NAME, self.nest_name.encode() + b'\0')
         uc.reg_write(UC_ARM_REG_R0, 0x1111)
         uc.reg_write(UC_ARM_REG_R1, self.NESTED_NAME)
         uc.reg_write(UC_ARM_REG_R2, 0)
@@ -312,27 +311,34 @@ class ExtensionLoaderTests(unittest.TestCase):
         self.assertNotIn(GUARD, m.files)
         self.assertEqual([(w, p) for w, p, *_ in m.fs_events], [('write', GUARD), ('remove', GUARD)])
 
-    def test_failed_guard_removal_is_retried_on_later_dispatches(self):
+    def test_guard_removal_that_fails_once_succeeds_on_the_second_try(self):
         m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1')})
         m.failing_removes = 1
         m.boot()
-        self.assertIn(GUARD, m.files)
-        self.assertEqual(m.tagged('EXTGRDRM'), [])
-        m.dispatch()
-        self.assertNotIn(GUARD, m.files)
-        self.assertEqual(m.tagged('EXTGRDRM'), [(1, 0)])
-        m.dispatch()
         self.assertEqual([w for w, *_ in m.fs_events], ['write', 'remove', 'remove'])
+        self.assertEqual(m.tagged('EXTGRDRM'), [(1, 0)])
+        self.assertNotIn(GUARD, m.files)
 
-    def test_guard_removal_gives_up_after_three_tries(self):
-        m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1')})
-        m.failing_removes = 10
+    def test_guard_that_cannot_be_removed_stays_and_the_next_boot_loads_nothing(self):
+        exts = {'a.hbapp': self.fixture(ident='FIX1'), 'b.hbapp': self.fixture(ident='FIX2')}
+        m = LoaderMachine(exts)
+        m.failing_removes = 10                            # every removal fails
         m.boot()
-        for _ in range(4):
-            m.dispatch()
-        self.assertEqual([w for w, *_ in m.fs_events], ['write'] + ['remove'] * 3)
         self.assertEqual(m.tagged('EXTGRDRM'), [(0, 0)])
         self.assertIn(GUARD, m.files)
+        # This boot goes on as usual: both registered, polled, apps registered.
+        self.assertEqual([i for i, *_ in m.registry()], [ext_id('FIX1'), ext_id('FIX2')])
+        self.assertIn('APPSREG', m.tags())
+        m.dispatch()
+        m.dispatch()
+        a, b = self.loaded(m)
+        self.assertEqual([self.fixture_state(m, x) for x in (a, b)], [(1, 3), (1, 3)])
+        self.assertEqual([w for w, *_ in m.fs_events], ['write', 'remove', 'remove'])  # no later tries
+        # Next boot: same disk, fresh memory.
+        disk = {p[len(DIR) + 1:]: d for p, d in m.files.items() if p.startswith(DIR + '/')}
+        n = LoaderMachine(disk).boot()
+        self.assertEqual(n.tagged('EXTGUARD'), [(0, 0)])
+        self.assert_untouched(n)
 
     def assert_nested_dispatch_went_to_stock(self, m):
         [(result, trace, inside)] = m.nested
@@ -366,42 +372,6 @@ class ExtensionLoaderTests(unittest.TestCase):
         # The second entry's trace call, once the first extension is registered: a
         # poll here would show as a second poll of FIX1.
         self.nested_case(lambda m, what, path: what == 'trace:EXTFIX  ' and m.registry() != [])
-
-    def retry_case(self, nest_name):
-        m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1')})
-        m.failing_removes = 1
-        m.boot()
-        self.assertIn(GUARD, m.files)
-        m.nest_name = nest_name
-        m.nest_when = lambda what, path: what == 'remove' and path == GUARD
-        m.dispatch()
-        [(result, _trace, inside)] = m.nested
-        self.assertEqual(result, 0x1234)
-        self.assertIn(('stock', (0x1111, m.NESTED_NAME, 0)), inside)
-        self.assertNotIn(('bt_poll',), inside)
-        self.assertNotIn(GUARD, m.files)
-        self.assertEqual(m.tagged('EXTGRDRM'), [(1, 1)])
-        return m
-
-    def test_dispatch_nested_in_the_guard_removal_retry_goes_to_stock(self):
-        m = self.retry_case('TestAction')
-        self.assertEqual(m.uc.mem_read(m.res_addr('s_refresh_pending'), 1)[0], 0)
-
-    def test_home_return_nested_in_the_retry_still_gets_its_refresh(self):
-        m = self.retry_case('HandleGotoMainScreen')
-        self.assertEqual(m.uc.mem_read(m.res_addr('s_refresh_pending'), 1)[0], 1)
-
-    def test_retry_waits_while_the_resident_registers_apps(self):
-        m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1')})
-        m.failing_removes = 1
-        m.nest_when = lambda what, path: what == 'read' and path == '/Library/devcolor'
-        m.boot()
-        [(_result, _trace, inside)] = m.nested
-        self.assertIn(('bt_poll',), inside)                    # a normal dispatch,
-        self.assertNotIn(('remove', GUARD), inside)            # but no file call of ours
-        self.assertIn(GUARD, m.files)
-        m.dispatch()
-        self.assertNotIn(GUARD, m.files)
 
     def test_legacy_slot_without_abi_words_is_skipped_without_running_code(self):
         legacy = self.fixture_hrl + struct.pack('<I', fnv1a32(self.fixture_hrl))
