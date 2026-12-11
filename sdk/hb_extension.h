@@ -16,31 +16,59 @@
  * word (the SDK's source timestamp) is not compared with anything, so an
  * extension versions its own state instead.
  *
- * Loading. Once per boot, on the UI task, in the resident's first Home action
- * dispatch and after its own firmware fixes are applied, the resident:
- *   1. does nothing if HB_EXTENSION_OFF_PATH or HB_EXTENSION_GUARD_PATH exists;
- *   2. lists HB_EXTENSION_DIR, keeps the regular files whose name ends in
- *      ".hbapp" (in any letter case) and does not start with '.', sorts the
- *      names bytewise and keeps the first HB_EXTENSION_MAX;
- *   3. writes HB_EXTENSION_GUARD_PATH, then for each name loads the image into
- *      its own OS-heap block with the checksum, ABI, firmware and relocation
- *      checks of the resident slot (a file that fails them is skipped and no
- *      code of it runs), calls its entry with a hb_extension_host_t, and
- *      registers the hb_extension_t the entry returns;
- *   4. polls every registered extension once, then removes the guard file.
- * File I/O can let another Home dispatch in. While steps 2 to 4 run, the
+ * Loading. Once per boot, on the UI task, the resident loads extensions in its
+ * first Home action dispatch, after its own firmware fixes are applied (not at
+ * its own entry, which runs earlier). It:
+ *   1. checks that HB_EXTENSION_DIR exists; without it nothing else happens: one
+ *      file-system call, nothing written;
+ *   2. loads nothing if HB_EXTENSION_OFF_PATH or HB_EXTENSION_GUARD_PATH exists;
+ *   3. lists HB_EXTENSION_DIR and keeps the regular files whose name is one or
+ *      more characters from [A-Za-z0-9._-], does not start with '.', ends in
+ *      ".hbapp" in any letter case, and is at most HB_EXTENSION_NAME_MAX
+ *      characters long; it sorts those names bytewise and keeps the first
+ *      HB_EXTENSION_MAX. With none, nothing is written;
+ *   4. writes the guard file (`starting`, HB_EXTENSION_GUARD_PATH). If that
+ *      fails, nothing is loaded, and a guard file the failed write left half
+ *      created is removed;
+ *   5. for each name, loads the image into its own OS-heap block, calls its
+ *      entry with a hb_extension_host_t and registers the hb_extension_t the
+ *      entry returns. Before any of its code runs, the image passes the checked
+ *      loader's checks (sdk/hb_reloc_file.c): checksum; ABI and firmware words
+ *      equal to the resident's; a well-formed header and relocation table; a
+ *      span of at most 1 MB and an alignment of at most 32 bytes; and a largest
+ *      free OS-heap block of at least max(span, file size) + alignment + 256 KB.
+ *      An old-style slot without the ABI/firmware/version words, which the
+ *      loader accepts for the resident's own image, is refused. A file that
+ *      fails any of this is skipped, its block freed, and none of its code runs;
+ *   6. polls every registered extension once, then removes the guard file,
+ *      trying a second time at once if the first removal fails. If both fail,
+ *      the guard file stays and the next boot starts without extensions.
+ * File I/O can let another Home dispatch in. While steps 1 to 6 run, the
  * resident passes any such dispatch straight to the firmware and polls nothing,
  * so an entry never runs alongside a poll or the resident's own setup.
  * A boot that dies between writing and removing the guard file leaves it behind,
  * so the next boot starts without extensions instead of failing the same way.
- * The guard covers an extension's entry and its first poll, not a later crash.
- * It stays until someone removes it (the installer does when it installs or
- * removes an extension). With no extension files, nothing is written. The off
- * file is the user's own switch: nothing creates or removes it for them.
+ * The guard file covers an extension's entry and its first poll, not a later
+ * crash. It stays until someone removes it (the installer does when it installs
+ * or removes an extension). The off file is the user's own switch: nothing
+ * creates or removes it for them.
+ *
+ * From then on, the resident calls each registered extension's poll on every
+ * Home action dispatch, after its own Bluetooth upkeep, in registration order:
+ * not in a dispatch that arrives while extensions are being loaded, and never
+ * re-entrantly (a dispatch nested inside a poll polls no extension).
  *
  * An extension is never unloaded. If its entry ran but returned no usable
  * descriptor, or an id that is already registered, it is not registered and not
  * polled, but its memory is kept: it may already have installed something.
+ *
+ * An extension can only patch firmware functions that the resident and the
+ * extensions loaded before it left stock: there is no hook chaining.
+ *
+ * sdk/hb_ext_lifecycle.h is unrelated apart from the word: it is a separate,
+ * host-owned observer for app launch and Home return events, and nothing
+ * produces those events yet. An extension gets no launch or Home-return event;
+ * poll is all it is called with after its entry.
  *
  * /Library/disabled stops the bootstrap from loading the resident at all, which
  * also means no extension runs.
@@ -89,8 +117,8 @@ typedef struct {
     uint32_t version;             /* HB_EXTENSION_VERSION                        */
     uint32_t size;                /* sizeof(hb_extension_t) in the extension     */
     uint32_t id;                  /* HB_EXTENSION_ID(...), unique, never zero    */
-    /* Optional. Called on the UI task at the top of every Home action dispatch.
-     * It must be cheap when idle and must not block. Home dispatch is quiet
+    /* Optional. Called on the UI task on each Home action dispatch (see
+     * "Loading" above). It must be cheap when idle and must not block. Home dispatch is quiet
      * while an app is in the foreground: an extension that needs upkeep then
      * puts a function pointer in its state for its own app to call. */
     void (*poll)(void);

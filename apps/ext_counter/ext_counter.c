@@ -56,6 +56,7 @@ HB_APP_ENTRY(payload_entry)
                               "see it count.", (unsigned long)state->polls);
     else
         lv_label_set_text(status, "The counter extension is not loaded.\n\n"
-                                  "Install it with\n./start extension install counter\n"
-                                  "and restart the iPod.");
+                                  "Install it with\n./start extension install counter\n\n"
+                                  "If it is installed, the EXT lines of "
+                                  "./start trace say why.");
 }

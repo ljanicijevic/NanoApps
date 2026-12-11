@@ -201,12 +201,12 @@ The link closes a few seconds after your app stops calling the API. Firmware 1.1
 
 An app's code is unloaded when you leave it. Some code has to stay: a Bluetooth channel whose callbacks the firmware keeps calling, or a hook on a firmware function. A resident extension is that code, installed on its own instead of in a modified `resident.hbapp`. The contract is [`sdk/hb_extension.h`](sdk/hb_extension.h); [`system/extensions/counter`](system/extensions/counter) is a small example to copy, and [`apps/ext_counter`](apps/ext_counter) is an app that reads it.
 
-Extensions live in `/Library/Extensions/<name>.hbapp`, at most four. Once per boot, on the first Home action and after its own firmware fixes, the resident loads each one (after the same checksum, ABI and firmware checks as its own image), calls its entry, and from then on calls its `poll` at the top of every Home action. An app finds an extension's state with `hb_extension_find(id)`. An extension is never unloaded.
+Extensions live in `/Library/Extensions/<name>.hbapp`, at most four; a name uses only `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, does not start with `.`, and is at most 47 characters with the suffix. Once per boot, in the first Home action and after its own firmware fixes, the resident loads each one, calls its entry, and from then on calls its `poll` on every Home action, after its own Bluetooth upkeep. Extensions are checked more strictly than the resident's own image: the same checksum, ABI, firmware and relocation checks, and an old-style slot without the ABI and firmware words is refused. An app finds an extension's state with `hb_extension_find(id)`. An extension is never unloaded.
 
 Two files in that folder control loading:
 
 - **`disabled`**: if it exists, no extension is loaded. It is yours to create and delete; nothing else touches it.
-- **`starting`**: the resident writes it before it loads the first extension and deletes it after every extension's entry and first `poll` have run. If a boot dies in between, the file stays, and the next boots start without extensions instead of failing the same way. Installing or removing an extension deletes it. It does not cover a crash after that, in a later `poll` or in a hook.
+- **`starting`**: the guard file. The resident writes it before it loads the first extension and deletes it after every extension's entry and first `poll` have run. If a boot dies in between, the file stays, and the next boots start without extensions instead of failing the same way. To load extensions again, delete `/Library/Extensions/starting` from the iPod's disk in Finder or File Explorer; installing or removing an extension deletes it too. It does not cover a crash after that, in a later `poll` or in a hook.
 
 Build and install the example, then open Ext Counter:
 
@@ -217,9 +217,28 @@ Build and install the example, then open Ext Counter:
 ./start extension remove counter
 ```
 
-An extension in its own project includes `sdk/hb_app.mk` with `EXTENSION := 1`; `./start extension install /path/to/it` builds and installs it. If its `Makefile` lists its own `SDK_SRCS_ONLY` and it calls the `hb_silver_patch_function_*` functions, add `sdk/hb_reloc.c` to that list: they need `hb_icache_invalidate`. Like every relocatable image, an extension's image is rounded up to a 4 KB boundary, so even a tiny one takes 4 KB of the OS heap for the whole boot.
+`install` and `remove` restart the iPod so the change takes effect; add `--no-restart` to only eject it, and the change takes effect at the next boot.
 
-**An extension has the resident's full privileges.** It runs inside the resident, can patch any firmware function, and can crash the iPod at every boot. The `starting` file only stops that for a crash in its entry or first `poll`; for a later crash, create `/Library/Extensions/disabled` or delete the extension in disk mode. The checksum only catches a damaged file; it does not say who wrote it. Install only extensions whose source you trust. `/Library/disabled` turns off the resident and with it every extension.
+An extension in its own project includes `sdk/hb_app.mk` with `EXTENSION := 1`; `./start extension install /path/to/it` builds and installs it. If its `Makefile` lists its own `SDK_SRCS_ONLY` and it calls the `hb_silver_patch_function_*` functions, add `sdk/hb_reloc.c` to that list: they need `hb_icache_invalidate`. The linker starts an image's `.data` on the next 4 KB page, so even a tiny extension occupies a little over 4 KB of the OS heap for the whole boot.
+
+`./start trace` shows what the loader did:
+
+| Tag | Value 1 | Value 2 |
+| --- | --- | --- |
+| `EXTOFF` | 0: `disabled` exists, nothing loaded | 0 |
+| `EXTGUARD` | 0: `starting` exists, nothing loaded | 0 |
+| `EXTLIST` | names kept (at most 4) | acceptable names over the limit, not loaded |
+| `EXTSKIP` | the file loader's status (high byte: the step that failed; low 24 bits: file length), or `0x80000000` + length for an old-style slot | index |
+| `EXTLOAD` | load address, logged before its entry runs | index |
+| `EXTREG` | registered id | index |
+| `EXTBAD` | descriptor address | 1 bad descriptor, 2 id already registered, 3 registry full |
+| `EXTNOGRD` | `starting` could not be written, nothing loaded; 1 if the half-written file was removed | 0 |
+| `EXTDONE` | extensions registered | Home dispatches passed to the firmware while loading |
+| `EXTGRDRM` | 1 if `starting` was removed after loading, 0 if both tries failed | 0 |
+
+The index is the position in the sorted list of names, from 0.
+
+**An extension has the resident's full privileges.** It runs inside the resident, can patch any firmware function, and can crash the iPod at every boot. The `starting` file only stops that for a crash in its entry or first `poll`; for a later crash, create `/Library/Extensions/disabled` or delete the extension from the iPod's disk in Finder or File Explorer. The checksum only catches a damaged file; it does not say who wrote it. Install only extensions whose source you trust. `/Library/disabled` turns off the resident and with it every extension.
 
 ### Run a one-off harness
 

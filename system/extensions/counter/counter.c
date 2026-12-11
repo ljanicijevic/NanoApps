@@ -2,8 +2,8 @@
  * counter.c — the smallest useful resident extension (sdk/hb_extension.h).
  *
  * The resident loads /Library/Extensions/counter.hbapp once per boot, calls
- * payload_entry() with its host block, and from then on calls poll() at the top
- * of every Home action dispatch. The extension counts both and publishes the
+ * payload_entry() with its host block, and from then on calls poll() on every
+ * Home action dispatch. The extension counts both and publishes the
  * counts as its state, which apps/ext_counter finds with hb_extension_find().
  *
  * Copy this folder to start a real extension. The parts every extension needs:
