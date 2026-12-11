@@ -11,7 +11,10 @@ No second computer or SSH dependency is needed. Firmware tools live in firmware/
   start extension install DIR build one and copy it to /Library/Extensions/
   start extension remove NAME delete one from /Library/Extensions/
                               (DIR: a folder anywhere, a name under
-                              system/extensions/, or a built .hbapp slot)
+                              system/extensions/, or a built .hbapp slot;
+                              install and remove also delete the guard file
+                              /Library/Extensions/starting and restart the
+                              iPod, or only eject it with --no-restart)
   start firmware build --revision 2012|2015   build, never flash
   start new NAME              scaffold an app
   start run HARNESS           build and execute a one-off SCSI harness
@@ -1055,32 +1058,28 @@ def _runtime_ready(tr):
         return False
 
 
+def _mount_ipod_disk(tr):
+    """Mount the iPod's FAT partition and return its root."""
+    if tr.darwin:
+        return tr.mac.mount()
+    tr.sh(_fat_mount_prep(tr.dev(), tr.part(), tr.mnt()))
+    return Path(tr.mnt())
+
+
 def _install_disk(tr, src, data, data_force):
     """Mount the iPod and merge the staged /Apps tree, preserving user data."""
     if tr.mode == "local":
-        if tr.darwin:
-            mount = tr.mac.mount()
-        else:
-            tr.sh(_fat_mount_prep(tr.dev(), tr.part(), tr.mnt()))
-            mount = Path(tr.mnt())
+        mount = _mount_ipod_disk(tr)
         loader = getattr(tr, "loader_bundle", None)
         runtime_ready = False
         if not loader:
             runtime_ready = _runtime_ready(tr)
             # SCSI reads unmount the disk on macOS; reacquire the current mount.
-            if tr.darwin:
-                mount = tr.mac.mount()
-            else:
-                tr.sh(_fat_mount_prep(tr.dev(), tr.part(), tr.mnt()))
-                mount = Path(tr.mnt())
+            mount = _mount_ipod_disk(tr)
         if not loader and not runtime_ready:
             setup_firmware(tr)
             loader = tr.loader_bundle
-            if tr.darwin:
-                mount = tr.mac.mount()
-            else:
-                tr.sh(_fat_mount_prep(tr.dev(), tr.part(), tr.mnt()))
-                mount = Path(tr.mnt())
+            mount = _mount_ipod_disk(tr)
         if loader:
             import json, hashlib
             from wrap_resident_slot import validate_hrl1, validate_slot
@@ -1257,14 +1256,6 @@ def _extension_slot(target):
                          "(does the Makefile set EXTENSION := 1? run make clean after renaming)")
     print(f"built {_checked_extension(built[0])}")
     return built[0]
-
-
-def _mount_ipod_disk(tr):
-    """Mount the iPod's FAT partition and return its root, as _install_disk does."""
-    if tr.darwin:
-        return tr.mac.mount()
-    tr.sh(_fat_mount_prep(tr.dev(), tr.part(), tr.mnt()))
-    return Path(tr.mnt())
 
 
 def cmd_extension(args, tr):

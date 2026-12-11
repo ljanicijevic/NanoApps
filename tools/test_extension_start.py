@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -22,8 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def load_start():
     loader = importlib.machinery.SourceFileLoader('nanoapps_start', str(ROOT / 'start'))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    # start re-executes itself under the checkout's .venv when there is one.
-    with patch.object(os, 'execv', side_effect=AssertionError('start tried to re-execute')), \
+    # start re-executes itself under the checkout's .venv when there is one and
+    # sys.prefix is another interpreter's: make it see its own .venv as running.
+    with patch.object(sys, 'prefix', str(ROOT / '.venv')), \
+            patch.object(os, 'execv', side_effect=AssertionError('start tried to re-execute')), \
             patch.dict(os.environ):
         loader.exec_module(module)
     return module
