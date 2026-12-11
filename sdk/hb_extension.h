@@ -19,8 +19,8 @@
  * dispatch and after its own firmware fixes are applied, the resident:
  *   1. does nothing if HB_EXTENSION_OFF_PATH or HB_EXTENSION_GUARD_PATH exists;
  *   2. lists HB_EXTENSION_DIR, keeps the regular files whose name ends in
- *      ".hbapp" and does not start with '.', sorts the names bytewise and keeps
- *      the first HB_EXTENSION_MAX;
+ *      ".hbapp" (in any letter case) and does not start with '.', sorts the
+ *      names bytewise and keeps the first HB_EXTENSION_MAX;
  *   3. writes HB_EXTENSION_GUARD_PATH, then for each name loads the image into
  *      its own OS-heap block with the checksum, ABI, firmware and relocation
  *      checks of the resident slot (a file that fails them is skipped and no
