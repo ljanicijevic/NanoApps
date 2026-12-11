@@ -12,8 +12,9 @@
  * writes it). The checksum finds accidental corruption. It does not authenticate
  * the publisher: an extension runs with the resident's full privileges, exactly
  * like a replaced resident would. The slot's ABI and firmware words must match
- * the resident's; its version word (the SDK's source timestamp) is not compared
- * with anything, so an extension versions its own state instead.
+ * the resident's, so an old-style slot without them is refused; its version
+ * word (the SDK's source timestamp) is not compared with anything, so an
+ * extension versions its own state instead.
  *
  * Loading. Once per boot, on the UI task, in the resident's first Home action
  * dispatch and after its own firmware fixes are applied, the resident:
@@ -27,8 +28,12 @@
  *      code of it runs), calls its entry with a hb_extension_host_t, and
  *      registers the hb_extension_t the entry returns;
  *   4. polls every registered extension once, then removes the guard file.
+ * File I/O can let another Home dispatch in. While steps 2 to 4 run, the
+ * resident passes any such dispatch straight to the firmware and polls nothing,
+ * so an entry never runs alongside a poll or the resident's own setup.
  * A boot that dies between writing and removing the guard file leaves it behind,
  * so the next boot starts without extensions instead of failing the same way.
+ * The guard covers an extension's entry and its first poll, not a later crash.
  * It stays until someone removes it (the installer does when it installs or
  * removes an extension). With no extension files, nothing is written. The off
  * file is the user's own switch: nothing creates or removes it for them.
