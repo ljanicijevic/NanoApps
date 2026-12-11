@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import tempfile
@@ -263,13 +264,11 @@ def install(staged, target, backup_root, resident=None, retired=()):
     return total, backup
 
 
-
 # ---- resident extensions (sdk/hb_extension.h) --------------------------------
 
 def _extension_contract():
     """The HB_EXTENSION_* paths and limits, read from the header the resident
     builds with (as runtime_compat.py reads hb_runtime_compat.h)."""
-    import re
     header = (Path(__file__).resolve().parents[1] / 'sdk/hb_extension.h').read_text()
 
     def define(name):
@@ -294,26 +293,24 @@ if {Path(_CONTRACT['GUARD_PATH']).parent, Path(_CONTRACT['OFF_PATH']).parent} !=
 
 
 def is_extension_name(filename):
-    """True for a file name the resident considers: it ends in '.hbapp' in any
-    letter case, does not start with '.', has at least one character before the
-    suffix and is at most HB_EXTENSION_NAME_MAX bytes. Characters that cannot
-    appear in a FAT file name (a path separator, NUL, control characters) are
-    refused too, since no such file can exist on the iPod."""
-    return (len(filename) > len(EXTENSION_SUFFIX) and
-            filename.lower().endswith(EXTENSION_SUFFIX) and
+    """True for a file name the resident considers: one or more characters from
+    [A-Za-z0-9._-], not starting with '.', ending in '.hbapp' in any letter case,
+    and at most HB_EXTENSION_NAME_MAX characters in total."""
+    return (re.fullmatch(r'[A-Za-z0-9._-]+', filename) is not None and
             not filename.startswith('.') and
-            len(filename.encode('utf-8', 'surrogateescape')) <= EXTENSION_NAME_MAX and
-            not any(c in '/\\' or ord(c) < 0x20 for c in filename))
+            len(filename) > len(EXTENSION_SUFFIX) and
+            filename.lower().endswith(EXTENSION_SUFFIX) and
+            len(filename) <= EXTENSION_NAME_MAX)
 
 
 def extension_filename(name):
     """The file name for an extension given as 'counter' or 'counter.hbapp',
     or ValueError if the resident would not load a file of that name."""
     filename = name if name.lower().endswith(EXTENSION_SUFFIX) else name + EXTENSION_SUFFIX
-    if not name or not is_extension_name(filename):
-        raise ValueError('invalid extension name %r: it needs at least one character before '
-                         '.hbapp, must not start with "." or contain "/", and may be at most %d '
-                         'bytes with the suffix' % (name, EXTENSION_NAME_MAX))
+    if not is_extension_name(filename):
+        raise ValueError('invalid extension name %r: use only A-Z, a-z, 0-9, ".", "_" and "-", '
+                         'do not start with ".", and keep it to at most %d characters with '
+                         'the .hbapp suffix' % (name, EXTENSION_NAME_MAX))
     return filename
 
 
@@ -335,15 +332,14 @@ def installed_extensions(volume):
     folder = Path(volume) / EXTENSION_DIR
     if not folder.is_dir() or folder.is_symlink():
         return []
-    return sorted((p.name for p in folder.iterdir()
-                   if is_extension_name(p.name) and p.is_file() and not p.is_symlink()),
-                  key=lambda n: n.encode('utf-8', 'surrogateescape'))
+    return sorted(p.name for p in folder.iterdir()
+                  if is_extension_name(p.name) and p.is_file() and not p.is_symlink())
 
 
 def _extension_folder(volume, filename):
     """Library/Extensions on the volume, after checking that nothing on the way to
-    `filename`, its temporary copy and the guard file is a symlink or the wrong
-    kind of file. Every check runs before anything is written or deleted."""
+    `filename`, its temporary copy and the guard file (`starting`) is a symlink
+    or the wrong kind of file. Every check runs before anything is written or deleted."""
     volume = Path(volume)
     library = volume / EXTENSION_DIR.parent
     folder = volume / EXTENSION_DIR
@@ -363,7 +359,7 @@ def _extension_folder(volume, filename):
 
 
 def _clear_extension_guard(folder):
-    # A boot that died while loading extensions leaves the guard behind and every
+    # A boot that died while loading extensions leaves the guard file behind and every
     # later boot skips extensions until it is removed. Changing the installed set
     # is the user's answer to that, so both install and remove clear it.
     guard = folder / EXTENSION_GUARD
@@ -373,21 +369,21 @@ def _clear_extension_guard(folder):
     return False
 
 
-def install_extension(slot, volume, name=None):
-    """Copy a wrapped extension slot to /Library/Extensions/<name>.hbapp.
+def install_extension(slot, volume):
+    """Copy a wrapped extension slot to /Library/Extensions/<name>.hbapp, <name>
+    being the slot's own file name.
 
     The file is checked as the resident will check it. It is written to
     <name>.hbapp.tmp, which the resident ignores, synced and read back; only a
-    copy that reads back intact is renamed over <name>.hbapp, and only then is the
-    guard file removed. A failure before the rename leaves the previous extension
-    and the guard as they were, and a rerun overwrites a temporary file left by a
-    killed run. `name` defaults to the slot's own file name. Returns the extension
-    files now installed, in load order.
+    copy that reads back intact is renamed over <name>.hbapp, and only then is
+    the guard file (`starting`) removed. A failure before the rename leaves the
+    previous extension and the guard file as they were, and a rerun overwrites a
+    temporary file left by a killed run. Returns the extension files now installed, in load order.
     """
     slot = Path(slot)
     data = slot.read_bytes()
     validate_extension_slot(data)
-    filename = extension_filename(slot.name if name is None else name)
+    filename = extension_filename(slot.name)
     folder = _extension_folder(volume, filename)
     folder.mkdir(parents=True, exist_ok=True)
     temporary = folder / (filename + '.tmp')
@@ -407,11 +403,11 @@ def install_extension(slot, volume, name=None):
 
 
 def remove_extension(volume, name):
-    """Delete /Library/Extensions/<name>.hbapp and the guard file.
+    """Delete /Library/Extensions/<name>.hbapp and the guard file (`starting`).
 
-    The guard is removed whether or not the extension was there, so removing the
-    extension that stopped a boot also re-enables the others. Returns
-    (removed the extension, removed the guard).
+    The guard file is removed whether or not the extension was there, so removing
+    the extension that stopped a boot also re-enables the others. Returns
+    (removed the extension, removed the guard file).
     """
     filename = extension_filename(name)
     folder = _extension_folder(volume, filename)
