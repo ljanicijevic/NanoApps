@@ -11,7 +11,9 @@
  * ABI/firmware/version words, then an FNV-1a checksum; tools/wrap_resident_slot.py
  * writes it). The checksum finds accidental corruption. It does not authenticate
  * the publisher: an extension runs with the resident's full privileges, exactly
- * like a replaced resident would.
+ * like a replaced resident would. The slot's ABI and firmware words must match
+ * the resident's; its version word (the SDK's source timestamp) is not compared
+ * with anything, so an extension versions its own state instead.
  *
  * Loading. Once per boot, on the UI task, in the resident's first Home action
  * dispatch and after its own firmware fixes are applied, the resident:
@@ -28,7 +30,8 @@
  * A boot that dies between writing and removing the guard file leaves it behind,
  * so the next boot starts without extensions instead of failing the same way.
  * It stays until someone removes it (the installer does when it installs or
- * removes an extension). With no extension files, nothing is written.
+ * removes an extension). With no extension files, nothing is written. The off
+ * file is the user's own switch: nothing creates or removes it for them.
  *
  * An extension is never unloaded. If its entry ran but returned no usable
  * descriptor, or an id that is already registered, it is not registered and not
@@ -93,6 +96,9 @@ typedef struct {
     void *state;
 } hb_extension_t;
 #define HB_EXTENSION_V1_SIZE  24u
+#if defined(__arm__)
+_Static_assert(sizeof(hb_extension_t) == HB_EXTENSION_V1_SIZE, "hb_extension_t v1 layout");
+#endif
 
 /* The image's entry point (linker entry `payload_entry`, like every relocatable
  * image). Called once per boot on the UI task. File I/O is allowed. An extension
