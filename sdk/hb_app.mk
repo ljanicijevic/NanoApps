@@ -124,6 +124,11 @@ endif
 # install does that). An extension usually sets SDK_SRCS_ONLY to the few SDK
 # files it calls, so it carries no unused code into the resident's heap.
 # Extensions kept outside this repository include this file by its path.
+# Only a Makefile or the make command line selects this mode: an EXTENSION
+# variable exported in the shell must not turn every app build into one.
+ifeq ($(origin EXTENSION),environment)
+  EXTENSION := 0
+endif
 EXTENSION ?= 0
 ifeq ($(EXTENSION),1)
   RELOC := 1

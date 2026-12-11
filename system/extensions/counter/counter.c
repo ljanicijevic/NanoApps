@@ -39,8 +39,8 @@ static const hb_extension_t s_extension = {
     .state   = &s_state,
 };
 
-/* The image's entry (the linker entry of every relocatable image). Its own
- * section keeps it from being discarded by --gc-sections. */
+/* The image's entry. hb_app.mk links every relocatable image with
+ * -e payload_entry, which is what keeps it through --gc-sections. */
 __attribute__((section(".text.entry"), used, noinline))
 const hb_extension_t *payload_entry(const hb_extension_host_t *host)
 {

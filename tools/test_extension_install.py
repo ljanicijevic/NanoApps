@@ -1,22 +1,28 @@
 """Installing and removing resident extensions on a stand-in for the iPod's disk."""
 import os
 from pathlib import Path
+import shutil
 import struct
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import app_install as app
-from wrap_resident_slot import wrap_slot
+from wrap_resident_slot import fnv1a32, wrap_slot
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def hrl1(marker=0):
+    """A minimal HRL1 image of one word and no relocations."""
+    return struct.pack('<6I', 0x314C5248, 0, 4, 4, 0, 4) + struct.pack('<I', marker)
 
 
 def slot(marker=0):
-    """A minimal valid slot: an HRL1 image of one word and no relocations."""
-    hrl1 = struct.pack('<6I', 0x314C5248, 0, 4, 4, 0, 4) + struct.pack('<I', marker)
-    return wrap_slot(hrl1, version=1)
+    return wrap_slot(hrl1(marker), version=1)
 
 
-class ExtensionInstallTests(unittest.TestCase):
+class ExtensionTestCase(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.root = Path(self.td.name)
@@ -34,9 +40,54 @@ class ExtensionInstallTests(unittest.TestCase):
         path.write_bytes(slot(marker))
         return path
 
-    def files(self):
-        return sorted(p.name for p in self.folder.iterdir())
+    def files(self, folder=None):
+        return sorted(p.name for p in (folder or self.folder).iterdir())
 
+    def tree(self):
+        return {str(p.relative_to(self.root)): p.read_bytes() if p.is_file() else None
+                for p in sorted(self.root.rglob('*'))}
+
+
+class ContractTests(unittest.TestCase):
+    def test_constants_come_from_the_header(self):
+        header = (ROOT / 'sdk/hb_extension.h').read_text()
+        self.assertIn('#define HB_EXTENSION_DIR         "/%s"' % app.EXTENSION_DIR, header)
+        self.assertIn('#define HB_EXTENSION_GUARD_PATH  "/%s/%s"' % (app.EXTENSION_DIR, app.EXTENSION_GUARD), header)
+        self.assertIn('#define HB_EXTENSION_OFF_PATH    "/%s/%s"' % (app.EXTENSION_DIR, app.EXTENSION_OFF), header)
+        self.assertIn('#define HB_EXTENSION_MAX         %du' % app.EXTENSION_MAX, header)
+        self.assertIn('#define HB_EXTENSION_NAME_MAX    %du' % app.EXTENSION_NAME_MAX, header)
+
+    def test_name_rule_matches_the_contract(self):
+        loaded = ['a.hbapp', 'my.ext.hbapp', 'Counter.HBAPP', 'x.hbapp.hbapp', 'sp ace.hbapp',
+                  'café.hbapp', 'starting.hbapp', 'x' * 41 + '.hbapp']
+        ignored = ['.hbapp', '.hidden.hbapp', 'counter', 'counter.hbapp.tmp', 'starting',
+                   'disabled', 'x' * 42 + '.hbapp', 'é' * 21 + '.hbapp', 'a/b.hbapp',
+                   'a\\b.hbapp', 'nul\0.hbapp', 'nl\n.hbapp', '']
+        for name in loaded:
+            with self.subTest(name=name):
+                self.assertTrue(app.is_extension_name(name))
+                self.assertEqual(app.extension_filename(name), name)
+        for name in ignored:
+            with self.subTest(name=name):
+                self.assertFalse(app.is_extension_name(name))
+        self.assertEqual(app.extension_filename('counter'), 'counter.hbapp')
+        self.assertEqual(app.extension_filename('my.ext'), 'my.ext.hbapp')
+        for name in ('', '.hbapp', '.hidden', 'a/b', '../counter', '..', '.', 'x' * 42, 'nul\0'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                app.extension_filename(name)
+
+    def test_slot_check_refuses_what_the_resident_would_skip(self):
+        app.validate_extension_slot(slot())
+        legacy = hrl1() + struct.pack('<I', fnv1a32(hrl1()))
+        flipped = bytearray(slot())
+        flipped[24] ^= 1
+        readme = (ROOT / 'README.md').read_bytes()
+        for data in (legacy, bytes(flipped), hrl1(), readme, b''):
+            with self.assertRaises(ValueError):
+                app.validate_extension_slot(data)
+
+
+class InstallTests(ExtensionTestCase):
     def test_install_creates_the_folder_and_publishes_the_slot(self):
         names = app.install_extension(self.built(), self.volume)
         self.assertEqual(names, ['counter.hbapp'])
@@ -51,42 +102,51 @@ class ExtensionInstallTests(unittest.TestCase):
         app.install_extension(self.built(marker=3), self.volume)
         self.assertEqual((self.folder / 'counter.hbapp').read_bytes(), slot(3))
         self.assertEqual((self.folder / 'airpods.hbapp').read_bytes(), slot(2))
-        # The user's off switch is theirs to remove.
+        # The off file is the user's own switch.
         self.assertTrue((self.folder / 'disabled').exists())
 
-    def test_install_and_remove_clear_the_guard_file(self):
+    def test_install_takes_an_explicit_name_but_not_an_empty_one(self):
+        app.install_extension(self.built(), self.volume, name='renamed')
+        self.assertEqual(self.files(), ['renamed.hbapp'])
+        with self.assertRaises(ValueError):
+            app.install_extension(self.built(), self.volume, name='')
+        self.assertEqual(self.files(), ['renamed.hbapp'])
+
+    def test_install_clears_the_guard_file(self):
         self.folder.mkdir(parents=True)
         (self.folder / 'starting').write_bytes(b'')
         app.install_extension(self.built(), self.volume)
         self.assertFalse((self.folder / 'starting').exists())
-        (self.folder / 'starting').write_bytes(b'')
-        self.assertTrue(app.remove_extension(self.volume, 'counter'))
-        self.assertFalse((self.folder / 'starting').exists())
-        # Removing a missing extension still clears a guard left by a failed boot.
-        (self.folder / 'starting').write_bytes(b'')
-        self.assertFalse(app.remove_extension(self.volume, 'counter.hbapp'))
-        self.assertFalse((self.folder / 'starting').exists())
 
-    def test_install_takes_an_explicit_name(self):
-        app.install_extension(self.built(), self.volume, name='renamed')
-        self.assertEqual(self.files(), ['renamed.hbapp'])
-
-    def test_invalid_slot_changes_nothing(self):
+    def test_invalid_slots_change_nothing(self):
         self.folder.mkdir(parents=True)
         (self.folder / 'counter.hbapp').write_bytes(slot(1))
         (self.folder / 'starting').write_bytes(b'')
-        bad = bytearray(slot(2))
-        bad[24] ^= 1
-        (self.build / 'counter.hbapp').write_bytes(bad)
-        with self.assertRaises(ValueError):
-            app.install_extension(self.build / 'counter.hbapp', self.volume)
-        (self.build / 'counter.hbapp').write_bytes(slot(2)[:-20] + slot(2)[-4:])
-        with self.assertRaises(ValueError):
-            app.install_extension(self.build / 'counter.hbapp', self.volume)
+        before = self.tree()
+        flipped = bytearray(slot(2))
+        flipped[24] ^= 1
+        legacy = hrl1(2) + struct.pack('<I', fnv1a32(hrl1(2)))
+        for data in (bytes(flipped), legacy, hrl1(2), b'not a slot'):
+            (self.build / 'counter.hbapp').write_bytes(data)
+            before[str((self.build / 'counter.hbapp').relative_to(self.root))] = data
+            with self.subTest(data=data[:8]), self.assertRaises(ValueError):
+                app.install_extension(self.build / 'counter.hbapp', self.volume)
+            self.assertEqual(self.tree(), before)
+
+    def test_bad_readback_keeps_the_previous_file_and_the_guard(self):
+        self.folder.mkdir(parents=True)
+        (self.folder / 'counter.hbapp').write_bytes(slot(1))
+        (self.folder / 'starting').write_bytes(b'')
+        real = Path.read_bytes
+        def corrupt(path):
+            data = real(path)
+            return data[:-1] + b'?' if path.name == 'counter.hbapp.tmp' else data
+        with patch.object(Path, 'read_bytes', corrupt), self.assertRaises(OSError):
+            app.install_extension(self.built(marker=2), self.volume)
         self.assertEqual((self.folder / 'counter.hbapp').read_bytes(), slot(1))
         self.assertEqual(self.files(), ['counter.hbapp', 'starting'])
 
-    def test_interrupted_copy_keeps_the_previous_file(self):
+    def test_interrupted_rename_keeps_the_previous_file(self):
         self.folder.mkdir(parents=True)
         (self.folder / 'counter.hbapp').write_bytes(slot(1))
         with patch.object(os, 'replace', side_effect=OSError('injected')), self.assertRaises(OSError):
@@ -94,31 +154,127 @@ class ExtensionInstallTests(unittest.TestCase):
         self.assertEqual((self.folder / 'counter.hbapp').read_bytes(), slot(1))
         self.assertEqual(self.files(), ['counter.hbapp'])
 
-    def test_names_the_resident_would_not_load_are_rejected(self):
-        for name in ('.hbapp', '.hidden', 'a/b', '../counter', 'x' * 42, 'sp ace'):
+    def test_temporary_file_has_a_fixed_name_the_resident_ignores(self):
+        self.folder.mkdir(parents=True)
+        # Left behind by a killed run.
+        (self.folder / 'counter.hbapp.tmp').write_bytes(b'partial')
+        self.assertEqual(app.installed_extensions(self.volume), [])
+        app.install_extension(self.built(), self.volume)
+        self.assertEqual(self.files(), ['counter.hbapp'])
+
+    def test_wrong_kinds_of_file_are_refused_before_writing(self):
+        cases = {
+            'Library is a file': lambda: (self.volume / 'Library').write_bytes(b''),
+            'Extensions is a file': lambda: (self.volume / 'Library').mkdir() or self.folder.write_bytes(b''),
+            'starting is a folder': lambda: (self.folder / 'starting').mkdir(parents=True),
+            'target is a folder': lambda: (self.folder / 'counter.hbapp').mkdir(parents=True),
+            'temporary is a folder': lambda: (self.folder / 'counter.hbapp.tmp').mkdir(parents=True),
+        }
+        for label, make in cases.items():
+            with self.subTest(label):
+                for child in self.volume.iterdir():
+                    shutil.rmtree(child) if child.is_dir() else child.unlink()
+                make()
+                built = self.built()
+                before = self.tree()
+                with self.assertRaises(ValueError):
+                    app.install_extension(built, self.volume)
+                with self.assertRaises(ValueError):
+                    app.remove_extension(self.volume, 'counter')
+                self.assertEqual(self.tree(), before)
+
+
+class RemoveTests(ExtensionTestCase):
+    def test_remove_deletes_the_file_and_the_guard(self):
+        app.install_extension(self.built(), self.volume)
+        app.install_extension(self.built('other.hbapp'), self.volume)
+        (self.folder / 'starting').write_bytes(b'')
+        (self.folder / 'disabled').write_bytes(b'')
+        self.assertEqual(app.remove_extension(self.volume, 'counter'), (True, True))
+        self.assertEqual(self.files(), ['disabled', 'other.hbapp'])
+
+    def test_remove_of_a_missing_extension_still_clears_the_guard(self):
+        self.folder.mkdir(parents=True)
+        (self.folder / 'starting').write_bytes(b'')
+        self.assertEqual(app.remove_extension(self.volume, 'counter.hbapp'), (False, True))
+        self.assertEqual(app.remove_extension(self.volume, 'counter.hbapp'), (False, False))
+        self.assertEqual(app.remove_extension(self.root / 'empty', 'counter'), (False, False))
+
+    def test_remove_takes_any_name_the_resident_loads(self):
+        self.folder.mkdir(parents=True)
+        for name in ('my.ext.hbapp', 'Upper.HBAPP', 'sp ace.hbapp'):
+            (self.folder / name).write_bytes(slot())
+        self.assertEqual(app.installed_extensions(self.volume), ['Upper.HBAPP', 'my.ext.hbapp', 'sp ace.hbapp'])
+        for name in ('my.ext', 'Upper.HBAPP', 'sp ace.hbapp'):
+            self.assertEqual(app.remove_extension(self.volume, name), (True, False))
+        self.assertEqual(self.files(), [])
+
+    def test_remove_refuses_names_outside_the_folder(self):
+        outside = self.volume / 'Library/counter.hbapp'
+        outside.parent.mkdir()
+        outside.write_bytes(slot())
+        for name in ('../counter', '../counter.hbapp', '/Library/counter', '', '.hbapp', '..'):
             with self.subTest(name=name), self.assertRaises(ValueError):
-                app.install_extension(self.built(), self.volume, name=name)
-        app.install_extension(self.built(), self.volume, name='x' * 41)  # 47 with '.hbapp'
-        with self.assertRaises(ValueError):
-            app.remove_extension(self.volume, '../Library')
-        self.assertEqual(self.files(), ['x' * 41 + '.hbapp'])
+                app.remove_extension(self.volume, name)
+        self.assertTrue(outside.exists())
 
-    def test_symlinked_target_is_refused(self):
-        elsewhere = self.root / 'elsewhere'
-        elsewhere.mkdir()
+
+class SymlinkTests(ExtensionTestCase):
+    def elsewhere(self):
+        target = self.root / 'elsewhere'
+        (target / 'Extensions').mkdir(parents=True)
+        for name in ('counter.hbapp', 'starting'):
+            (target / 'Extensions' / name).write_bytes(b'keep')
+        return target
+
+    def check_refused(self, target):
+        built = self.built()
+        before = self.tree()
+        with self.assertRaises(ValueError):
+            app.install_extension(built, self.volume)
+        with self.assertRaises(ValueError):
+            app.remove_extension(self.volume, 'counter')
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.files(target / 'Extensions'), ['counter.hbapp', 'starting'])
+
+    def test_symlinked_library_is_refused(self):
+        target = self.elsewhere()
+        (self.volume / 'Library').symlink_to(target)
+        self.check_refused(target)
+
+    def test_symlinked_extensions_folder_is_refused(self):
+        target = self.elsewhere()
         (self.volume / 'Library').mkdir()
-        self.folder.symlink_to(elsewhere)
-        with self.assertRaises(ValueError):
-            app.install_extension(self.built(), self.volume)
-        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.folder.symlink_to(target / 'Extensions')
+        self.check_refused(target)
+        self.assertEqual(app.installed_extensions(self.volume), [])
 
+    def test_symlinked_extension_file_is_refused(self):
+        target = self.elsewhere()
+        self.folder.mkdir(parents=True)
+        (self.folder / 'counter.hbapp').symlink_to(target / 'Extensions/counter.hbapp')
+        self.check_refused(target)
+        self.assertEqual(app.installed_extensions(self.volume), [])
+
+    def test_symlinked_temporary_file_is_refused(self):
+        target = self.elsewhere()
+        self.folder.mkdir(parents=True)
+        (self.folder / 'counter.hbapp.tmp').symlink_to(target / 'Extensions/counter.hbapp')
+        built = self.built()
+        before = self.tree()
+        with self.assertRaises(ValueError):
+            app.install_extension(built, self.volume)
+        self.assertEqual(self.tree(), before)
+
+
+class ListingTests(ExtensionTestCase):
     def test_installed_extensions_lists_in_load_order(self):
         self.folder.mkdir(parents=True)
-        for name in ('b.hbapp', 'B.hbapp.tmp', 'a_2.hbapp', '.nanoapps-x.hbapp', 'disabled', 'starting'):
+        for name in ('b.hbapp', 'B.hbapp.tmp', 'a_2.HBAPP', '.nanoapps-x.hbapp', 'disabled',
+                     'starting', 'x' * 42 + '.hbapp', 'Z.hbapp'):
             (self.folder / name).write_bytes(b'')
         (self.folder / 'dir.hbapp').mkdir()
-        expected = sorted(['b.hbapp', 'a_2.hbapp'], key=str.encode)
-        self.assertEqual(app.installed_extensions(self.volume), expected)
+        self.assertEqual(app.installed_extensions(self.volume), ['Z.hbapp', 'a_2.HBAPP', 'b.hbapp'])
         self.assertEqual(app.installed_extensions(self.root / 'empty'), [])
 
 
