@@ -263,84 +263,160 @@ def install(staged, target, backup_root, resident=None, retired=()):
     return total, backup
 
 
+
 # ---- resident extensions (sdk/hb_extension.h) --------------------------------
 
-EXTENSION_DIR = Path('Library/Extensions')
-EXTENSION_GUARD = 'starting'    # HB_EXTENSION_GUARD_PATH
-EXTENSION_OFF = 'disabled'      # HB_EXTENSION_OFF_PATH
-EXTENSION_MAX = 4               # HB_EXTENSION_MAX
-EXTENSION_NAME_MAX = 47         # HB_EXTENSION_NAME_MAX, including '.hbapp'
-EXTENSION_NAME_CHARS = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-')
+def _extension_contract():
+    """The HB_EXTENSION_* paths and limits, read from the header the resident
+    builds with (as runtime_compat.py reads hb_runtime_compat.h)."""
+    import re
+    header = (Path(__file__).resolve().parents[1] / 'sdk/hb_extension.h').read_text()
+
+    def define(name):
+        match = re.search(r'^#define ' + name + r'\s+("[^"]*"|0x[0-9a-fA-F]+u?|[0-9]+u?)\s*$', header, re.M)
+        if not match:
+            raise ValueError('missing extension contract constant: ' + name)
+        value = match[1]
+        return value[1:-1] if value.startswith('"') else int(value.rstrip('u'), 0)
+    return {name: define('HB_EXTENSION_' + name)
+            for name in ('DIR', 'OFF_PATH', 'GUARD_PATH', 'MAX', 'NAME_MAX')}
+
+
+_CONTRACT = _extension_contract()
+EXTENSION_DIR = Path(_CONTRACT['DIR'].lstrip('/'))           # Library/Extensions
+EXTENSION_GUARD = Path(_CONTRACT['GUARD_PATH']).name           # starting
+EXTENSION_OFF = Path(_CONTRACT['OFF_PATH']).name               # disabled
+EXTENSION_MAX = _CONTRACT['MAX']
+EXTENSION_NAME_MAX = _CONTRACT['NAME_MAX']
+EXTENSION_SUFFIX = '.hbapp'
+if {Path(_CONTRACT['GUARD_PATH']).parent, Path(_CONTRACT['OFF_PATH']).parent} != {Path(_CONTRACT['DIR'])}:
+    raise ValueError('the extension guard and off files must be in the extension folder')
+
+
+def is_extension_name(filename):
+    """True for a file name the resident considers: it ends in '.hbapp' in any
+    letter case, does not start with '.', has at least one character before the
+    suffix and is at most HB_EXTENSION_NAME_MAX bytes. Characters that cannot
+    appear in a FAT file name (a path separator, NUL, control characters) are
+    refused too, since no such file can exist on the iPod."""
+    return (len(filename) > len(EXTENSION_SUFFIX) and
+            filename.lower().endswith(EXTENSION_SUFFIX) and
+            not filename.startswith('.') and
+            len(filename.encode('utf-8', 'surrogateescape')) <= EXTENSION_NAME_MAX and
+            not any(c in '/\\' or ord(c) < 0x20 for c in filename))
 
 
 def extension_filename(name):
-    """'<name>.hbapp' for an extension name, or ValueError if the resident would
-    not load it (too long, hidden, or not a plain file name)."""
-    if name.endswith('.hbapp'):
-        name = name[:-len('.hbapp')]
-    filename = name + '.hbapp'
-    if not name or any(c not in EXTENSION_NAME_CHARS for c in name) or len(filename) > EXTENSION_NAME_MAX:
-        raise ValueError('invalid extension name: ' + repr(name))
+    """The file name for an extension given as 'counter' or 'counter.hbapp',
+    or ValueError if the resident would not load a file of that name."""
+    filename = name if name.lower().endswith(EXTENSION_SUFFIX) else name + EXTENSION_SUFFIX
+    if not name or not is_extension_name(filename):
+        raise ValueError('invalid extension name %r: it needs at least one character before '
+                         '.hbapp, must not start with "." or contain "/", and may be at most %d '
+                         'bytes with the suffix' % (name, EXTENSION_NAME_MAX))
     return filename
 
 
+def validate_extension_slot(data):
+    """Check a file as the resident checks an extension: a wrapped slot with this
+    runtime's ABI and firmware words. Returns the HRL1 image."""
+    from wrap_resident_slot import validate_slot
+    hrl1, version = validate_slot(data)
+    if not version:
+        raise ValueError('a legacy slot without the ABI/firmware/version words is not an '
+                         'extension; build it with EXTENSION := 1 and install '
+                         'build/Extensions/NAME.hbapp')
+    return hrl1
+
+
 def installed_extensions(volume):
-    """The extension files on a volume, in the order the resident loads them."""
+    """The extension files on a volume, in the order the resident loads them
+    (only the first EXTENSION_MAX are loaded)."""
     folder = Path(volume) / EXTENSION_DIR
-    if not folder.is_dir():
+    if not folder.is_dir() or folder.is_symlink():
         return []
     return sorted((p.name for p in folder.iterdir()
-                   if p.is_file() and p.name.endswith('.hbapp') and not p.name.startswith('.')),
-                  key=lambda n: n.encode())
+                   if is_extension_name(p.name) and p.is_file() and not p.is_symlink()),
+                  key=lambda n: n.encode('utf-8', 'surrogateescape'))
+
+
+def _extension_folder(volume, filename):
+    """Library/Extensions on the volume, after checking that nothing on the way to
+    `filename`, its temporary copy and the guard file is a symlink or the wrong
+    kind of file. Every check runs before anything is written or deleted."""
+    volume = Path(volume)
+    library = volume / EXTENSION_DIR.parent
+    folder = volume / EXTENSION_DIR
+    target, temporary, guard = folder / filename, folder / (filename + '.tmp'), folder / EXTENSION_GUARD
+    for path in (library, folder, target, temporary):
+        if path.is_symlink():
+            raise ValueError('symlink in extension target: ' + str(path))
+    for path in (library, folder):
+        if path.exists() and not path.is_dir():
+            raise ValueError('not a folder: ' + str(path))
+    for path in (target, temporary):
+        if path.exists() and not path.is_file():
+            raise ValueError('not a file: ' + str(path))
+    if guard.exists() and not guard.is_symlink() and not guard.is_file():
+        raise ValueError('not a file: ' + str(guard))
+    return folder
 
 
 def _clear_extension_guard(folder):
     # A boot that died while loading extensions leaves the guard behind and every
     # later boot skips extensions until it is removed. Changing the installed set
     # is the user's answer to that, so both install and remove clear it.
-    (folder / EXTENSION_GUARD).unlink(missing_ok=True)
+    guard = folder / EXTENSION_GUARD
+    if guard.is_symlink() or guard.exists():
+        guard.unlink()
+        return True
+    return False
 
 
 def install_extension(slot, volume, name=None):
     """Copy a wrapped extension slot to /Library/Extensions/<name>.hbapp.
 
-    The file is checked as the resident will check it, written under a hidden
-    temporary name the resident ignores, read back, and renamed into place, so
-    an interrupted copy never leaves a partial extension. `name` defaults to the
-    slot's own file name. Returns the extension files now installed, in load
-    order.
+    The file is checked as the resident will check it. It is written to
+    <name>.hbapp.tmp, which the resident ignores, synced and read back; only a
+    copy that reads back intact is renamed over <name>.hbapp, and only then is the
+    guard file removed. A failure before the rename leaves the previous extension
+    and the guard as they were, and a rerun overwrites a temporary file left by a
+    killed run. `name` defaults to the slot's own file name. Returns the extension
+    files now installed, in load order.
     """
-    from wrap_resident_slot import validate_slot
     slot = Path(slot)
     data = slot.read_bytes()
-    validate_slot(data)
-    filename = extension_filename(name or slot.name)
-    volume = Path(volume)
-    folder = volume / EXTENSION_DIR
-    for current in (volume / 'Library', folder, folder / filename):
-        if current.is_symlink():
-            raise ValueError('symlink in install target: ' + str(current))
-    if (folder / filename).exists() and not (folder / filename).is_file():
-        raise ValueError('install target is not a file: ' + str(folder / filename))
-    atomic_write(folder / filename, data)
+    validate_extension_slot(data)
+    filename = extension_filename(slot.name if name is None else name)
+    folder = _extension_folder(volume, filename)
+    folder.mkdir(parents=True, exist_ok=True)
+    temporary = folder / (filename + '.tmp')
+    try:
+        with open(temporary, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if temporary.read_bytes() != data:
+            raise OSError('readback failed: ' + str(temporary))
+        os.replace(temporary, folder / filename)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     _clear_extension_guard(folder)
     return installed_extensions(volume)
 
 
 def remove_extension(volume, name):
-    """Delete /Library/Extensions/<name>.hbapp. Returns whether it was there.
+    """Delete /Library/Extensions/<name>.hbapp and the guard file.
 
-    The guard file is removed either way, so removing an extension that stopped
-    a boot also re-enables the others.
+    The guard is removed whether or not the extension was there, so removing the
+    extension that stopped a boot also re-enables the others. Returns
+    (removed the extension, removed the guard).
     """
     filename = extension_filename(name)
-    folder = Path(volume) / EXTENSION_DIR
-    if folder.is_symlink() or (folder / filename).is_symlink():
-        raise ValueError('symlink in install target: ' + str(folder / filename))
-    path = folder / filename
-    existed = path.is_file()
-    if existed:
-        path.unlink()
-    if folder.is_dir():
-        _clear_extension_guard(folder)
-    return existed
+    folder = _extension_folder(volume, filename)
+    target = folder / filename
+    removed = target.is_file()
+    if removed:
+        target.unlink()
+    return removed, folder.is_dir() and _clear_extension_guard(folder)
