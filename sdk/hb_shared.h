@@ -18,6 +18,7 @@
 #include "hb_net.h"
 #include "hb_statusicon.h"
 #include "hb_bt.h"
+#include "hb_extension.h"
 
 #define HB_SHARED_MAGIC    0x48534248u   /* 'HBSH' */
 #define HB_SHARED_VERSION  2u
@@ -76,6 +77,9 @@ typedef struct hb_shared {
     /* Appended (version unchanged): networking over Bluetooth tethering, see hb_net.h.
      * Check net.magic == HB_NET_SLOT_MAGIC first: older residents end before it. */
     hb_net_slot_t net;
+    /* Appended (version unchanged): resident extensions, see hb_extension.h. Check
+     * ext.magic == HB_EXTENSION_SLOT_MAGIC first: older residents end before it. */
+    hb_extension_slot_t ext;
 } hb_shared_t;
 
 /* Set by the image's entry (resident: its own block; app: the entry argument). */
