@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>	<string>org.nanoapps.ext_counter</string>
+	<key>CFBundleName</key>		<string>Ext Counter</string>
+	<key>CFBundleExecutable</key>	<string>ext_counter</string>
+	<key>HBAppKind</key>			<integer>1</integer>
+	<key>HBIconGlyph</key>		<string>puzzle-piece</string>
+	<key>HBIconColor</key>		<string>#0f766e</string>
+</dict>
+</plist>
