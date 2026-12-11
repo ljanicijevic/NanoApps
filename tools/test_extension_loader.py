@@ -79,20 +79,23 @@ class LoaderMachine(ChainMachine):
         self.dir_calls = []
         self.fail_guard_write = False
         self.failing_removes = 0
-        self.nest_when = None          # predicate(what, address) -> nest a dispatch here
-        self.nested = []               # (result, trace) of each nested dispatch
-        self.uc.mem_write(self.NESTED_NAME, b'TestAction\0')
+        self.nest_when = None          # predicate(what, path) -> nest a dispatch here
+        self.nest_name = 'TestAction'
+        self.nested = []               # (result, trace, calls made inside) per nested dispatch
         self.extra_handlers[self.NESTED_RET] = self.nested_returned
         self.dir_fns = {self.res_addr(f'hb_fs_dir_{n}'): n for n in ('open', 'close')}
+        self.bt_poll = self.res_addr('bt_serial_poll')
 
     def on_call(self, uc, address, size, data):
         what = self.handlers.get(address)
         if address == self.res_addr('hb_trace_log'):
             what = 'trace:' + bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R0), 8)).decode(errors='replace')
         if self.nest_when and self.nest_when(what, self.string(uc.reg_read(UC_ARM_REG_R0))
-                                             if what in ('write', 'size', 'read') else None):
+                                             if what in ('write', 'remove', 'size', 'read') else None):
             self.nest_when = None
             return self.nest(uc, address)
+        if address == self.bt_poll:
+            self.calls.append(('bt_poll',))
         if address in self.dir_fns:      # ('open', path) or ('close',); the catalog lists /Apps too
             fn = self.dir_fns[address]
             self.dir_calls.append((fn, self.string(uc.reg_read(UC_ARM_REG_R1))) if fn == 'open' else (fn,))
@@ -113,7 +116,8 @@ class LoaderMachine(ChainMachine):
     def nest(self, uc, address):
         """Run a Home dispatch now, then resume the interrupted call at `address`."""
         regs = (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_LR)
-        self.resume = (address, [(r, uc.reg_read(r)) for r in regs])
+        self.resume = (address, [(r, uc.reg_read(r)) for r in regs], len(self.calls))
+        uc.mem_write(self.NESTED_NAME, self.nest_name.encode() + b'\0')
         uc.reg_write(UC_ARM_REG_R0, 0x1111)
         uc.reg_write(UC_ARM_REG_R1, self.NESTED_NAME)
         uc.reg_write(UC_ARM_REG_R2, 0)
@@ -121,8 +125,8 @@ class LoaderMachine(ChainMachine):
         uc.reg_write(UC_ARM_REG_PC, self.word(SLOT))
 
     def nested_returned(self, uc):
-        self.nested.append((uc.reg_read(UC_ARM_REG_R0), self.trace()))
-        address, regs = self.resume
+        address, regs, first = self.resume
+        self.nested.append((uc.reg_read(UC_ARM_REG_R0), self.trace(), self.calls[first:]))
         for r, v in regs:
             uc.reg_write(r, v)
         uc.reg_write(UC_ARM_REG_PC, address | 1)
@@ -220,8 +224,16 @@ class ExtensionLoaderTests(unittest.TestCase):
 
     # ---- cases ----------------------------------------------------------------
 
+    def assert_no_later_removal(self, m):
+        # Nothing was armed: later dispatches try no guard removal.
+        m.dispatch()
+        m.dispatch()
+        self.assertFalse([c for c in m.calls if c[0] == 'remove' and c[1] == GUARD])
+        self.assertEqual(m.tagged('EXTGRDRM'), [])
+
     def test_no_directory_reads_and_writes_nothing(self):
         m = LoaderMachine(directory=False).boot()
+        self.assert_no_later_removal(m)
         self.assert_untouched(m)
         self.assertEqual(m.ext_paths_touched(), [])
         self.assertFalse([t for t, *_ in m.trace() if t.startswith('EXT')])
@@ -323,10 +335,12 @@ class ExtensionLoaderTests(unittest.TestCase):
         self.assertIn(GUARD, m.files)
 
     def assert_nested_dispatch_went_to_stock(self, m):
-        [(result, trace)] = m.nested
+        [(result, trace, inside)] = m.nested
         self.assertEqual(result, 0x1234)                       # the stock handler's
-        self.assertIn(('stock', (0x1111, m.NESTED_NAME, 0)), m.calls)
+        self.assertIn(('stock', (0x1111, m.NESTED_NAME, 0)), inside)
+        self.assertNotIn(('bt_poll',), inside)                 # nothing of ours ran
         self.assertNotIn('APPLOAD', [t for t, *_ in trace])
+        self.assertEqual(m.tagged('EXTDONE'), [(2, 1)])        # one dispatch forwarded
         tags = m.tags()
         self.assertLess(tags.index('EXTGRDRM'), tags.index('APPLOAD'))
         # The boot itself went on as usual.
@@ -352,6 +366,42 @@ class ExtensionLoaderTests(unittest.TestCase):
         # The second entry's trace call, once the first extension is registered: a
         # poll here would show as a second poll of FIX1.
         self.nested_case(lambda m, what, path: what == 'trace:EXTFIX  ' and m.registry() != [])
+
+    def retry_case(self, nest_name):
+        m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1')})
+        m.failing_removes = 1
+        m.boot()
+        self.assertIn(GUARD, m.files)
+        m.nest_name = nest_name
+        m.nest_when = lambda what, path: what == 'remove' and path == GUARD
+        m.dispatch()
+        [(result, _trace, inside)] = m.nested
+        self.assertEqual(result, 0x1234)
+        self.assertIn(('stock', (0x1111, m.NESTED_NAME, 0)), inside)
+        self.assertNotIn(('bt_poll',), inside)
+        self.assertNotIn(GUARD, m.files)
+        self.assertEqual(m.tagged('EXTGRDRM'), [(1, 1)])
+        return m
+
+    def test_dispatch_nested_in_the_guard_removal_retry_goes_to_stock(self):
+        m = self.retry_case('TestAction')
+        self.assertEqual(m.uc.mem_read(m.res_addr('s_refresh_pending'), 1)[0], 0)
+
+    def test_home_return_nested_in_the_retry_still_gets_its_refresh(self):
+        m = self.retry_case('HandleGotoMainScreen')
+        self.assertEqual(m.uc.mem_read(m.res_addr('s_refresh_pending'), 1)[0], 1)
+
+    def test_retry_waits_while_the_resident_registers_apps(self):
+        m = LoaderMachine({'a.hbapp': self.fixture(ident='FIX1')})
+        m.failing_removes = 1
+        m.nest_when = lambda what, path: what == 'read' and path == '/Library/devcolor'
+        m.boot()
+        [(_result, _trace, inside)] = m.nested
+        self.assertIn(('bt_poll',), inside)                    # a normal dispatch,
+        self.assertNotIn(('remove', GUARD), inside)            # but no file call of ours
+        self.assertIn(GUARD, m.files)
+        m.dispatch()
+        self.assertNotIn(GUARD, m.files)
 
     def test_legacy_slot_without_abi_words_is_skipped_without_running_code(self):
         legacy = self.fixture_hrl + struct.pack('<I', fnv1a32(self.fixture_hrl))
@@ -441,6 +491,7 @@ class ExtensionLoaderTests(unittest.TestCase):
     def test_off_file_loads_nothing_and_writes_nothing(self):
         m = LoaderMachine({'counter.hbapp': self.counter(), 'disabled': b''}).boot()
         self.assertEqual(m.tagged('EXTOFF'), [(0, 0)])
+        self.assert_no_later_removal(m)
         self.assert_untouched(m)
         self.assertIn(f'{DIR}/disabled', m.files)
         self.assertNotIn(('open', DIR), m.dir_calls)           # not even listed
@@ -449,6 +500,7 @@ class ExtensionLoaderTests(unittest.TestCase):
     def test_guard_file_loads_nothing_and_stays(self):
         m = LoaderMachine({'counter.hbapp': self.counter(), 'starting': b''}).boot()
         self.assertEqual(m.tagged('EXTGUARD'), [(0, 0)])
+        self.assert_no_later_removal(m)
         self.assert_untouched(m)
         self.assertIn(GUARD, m.files)
         self.assertEqual(m.find(CNTR), 0)
