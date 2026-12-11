@@ -210,9 +210,9 @@ static void ext_load_one(const char *name, uint32_t index)
 
     void *arena = 0;
     uint8_t *base = 0;
-    uint32_t len = 0, span = 0, image = 0, version = 0;
-    void *entry = hb_reloc_load_file_checked_at(path, 0, &arena, &len, &base, &span,
-                                                &image, &version);
+    uint32_t len = 0, version = 0;
+    void *entry = hb_reloc_load_file_checked_at(path, 0, &arena, &len, &base, 0, 0,
+                                                &version);
     if (!entry) {
         hb_trace_log("EXTSKIP ", hb_reloc_file_status(), index);
         return;
@@ -222,8 +222,10 @@ static void ext_load_one(const char *name, uint32_t index)
         hb_trace_log("EXTSKIP ", EXT_SKIP_LEGACY | (len & 0x00ffffffu), index);
         return;
     }
-    /* Logged before the entry runs, so a crash inside it names the image. */
-    hb_trace_log("EXTLOAD ", (uint32_t)(uintptr_t)base, span);
+    /* Logged before the entry runs, so a crash inside it can be matched to this
+     * image: its base, and its index in the sorted names. The file loader's
+     * RLHDR entry for it, logged earlier, has its span. */
+    hb_trace_log("EXTLOAD ", (uint32_t)(uintptr_t)base, index);
     const hb_extension_t *ext = ((hb_extension_entry_t)entry)(&s_ext_host);
     int why = ext_registry_add(&s_ext, ext);
     if (why != EXT_REG_OK)
@@ -244,7 +246,7 @@ static void ext_load_all(hb_shared_t *shared, uint32_t resident_version)
         return;
     }
     if (hb_fs_exists(HB_EXTENSION_GUARD_PATH)) {
-        hb_trace_log("EXTGUARD", 0, 0);       /* a previous boot died loading them */
+        hb_trace_log("EXTGUARD", 0, 0);   /* a previous boot left the guard file */
         return;
     }
 
@@ -263,10 +265,11 @@ static void ext_load_all(hb_shared_t *shared, uint32_t resident_version)
     if (!s_ext_names.count)
         return;
 
-    /* Without a guard on disk a crashing extension would crash every boot, so
-     * none is loaded if it cannot be written. A failed write can still leave the
-     * file created and empty, and that would turn extensions off for good. */
-    if (!hb_fs_write(HB_EXTENSION_GUARD_PATH, "loading\n", 8u)) {
+    /* Without the guard file (`starting`) a crashing extension would crash every
+     * boot, so none is loaded if it cannot be written. A failed write can still
+     * leave the file created and empty, and that would turn extensions off for
+     * good, so it is removed. */
+    if (!hb_fs_write(HB_EXTENSION_GUARD_PATH, "starting\n", 9u)) {
         hb_trace_log("EXTNOGRD", (uint32_t)hb_fs_remove(HB_EXTENSION_GUARD_PATH), 0);
         return;
     }
@@ -279,9 +282,9 @@ static void ext_load_all(hb_shared_t *shared, uint32_t resident_version)
         ext_load_one(s_ext_names.name[i], i);
     ext_registry_poll(&s_ext);
     hb_trace_log("EXTDONE ", s_ext.count, s_ext_forwarded);
-    /* One immediate second try. If both fail the guard stays, and the next boot
-     * starts without extensions: the safe direction. EXTGRDRM 0 says why, and
-     * installing or removing an extension clears the guard. */
+    /* One immediate second try. If both fail the guard file stays, and the next
+     * boot starts without extensions: the safe direction. EXTGRDRM 0 records that
+     * the removal failed; installing or removing an extension deletes the file. */
     bool removed = hb_fs_remove(HB_EXTENSION_GUARD_PATH) ||
                    hb_fs_remove(HB_EXTENSION_GUARD_PATH);
     hb_trace_log("EXTGRDRM", (uint32_t)removed, 0);

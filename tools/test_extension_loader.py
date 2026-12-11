@@ -69,8 +69,6 @@ class LoaderMachine(ChainMachine):
 
     def __init__(self, extensions=None, directory=True):
         super().__init__(real_resident=True)
-        # Not needed here, and it makes Unicorn misrun ext_registry.c's IT blocks.
-        self.uc.hook_del(self.write_hook)
         if directory:
             self.files[DIR] = b''          # hb_fs_is_dir is mocked as "exists"
         for name, data in (extensions or {}).items():
@@ -213,7 +211,7 @@ class ExtensionLoaderTests(unittest.TestCase):
 
     def loaded(self, m):
         """Base addresses of the images whose entry was called, in load order."""
-        return [base for base, _span in m.tagged('EXTLOAD')]
+        return [base for base, _index in m.tagged('EXTLOAD')]
 
     def assert_untouched(self, m):
         self.assertEqual(m.written_files, {})
@@ -224,7 +222,7 @@ class ExtensionLoaderTests(unittest.TestCase):
     # ---- cases ----------------------------------------------------------------
 
     def assert_no_later_removal(self, m):
-        # Nothing was armed: later dispatches try no guard removal.
+        # Later dispatches never touch the guard file.
         m.dispatch()
         m.dispatch()
         self.assertFalse([c for c in m.calls if c[0] == 'remove' and c[1] == GUARD])
@@ -248,8 +246,10 @@ class ExtensionLoaderTests(unittest.TestCase):
 
     def test_counter_loads_once_and_is_polled_on_every_dispatch(self):
         m = LoaderMachine({'counter.hbapp': self.counter()}).boot()
-        [(base, span)] = m.tagged('EXTLOAD')
-        self.assertEqual(span, hrl_info(self.counter_hrl)[2])
+        [(base, index)] = m.tagged('EXTLOAD')
+        self.assertEqual(index, 0)
+        # Its span is in the file loader's own entry.
+        self.assertIn((hrl_info(self.counter_hrl)[2], len(self.counter())), m.tagged('RLHDR'))
         self.assertIn(base, m.live_allocs)
         self.assertEqual(m.tagged('EXTREG'), [(CNTR, 0)])
         self.assertEqual(m.tagged('EXTDONE'), [(1, 0)])
@@ -284,6 +284,7 @@ class ExtensionLoaderTests(unittest.TestCase):
                            'b.hbapp': self.fixture(ident='FIX2')}).boot()
         (w, wpath, wtrace, wstates), (r, rpath, rtrace, rstates) = m.fs_events
         self.assertEqual((w, wpath, r, rpath), ('write', GUARD, 'remove', GUARD))
+        self.assertEqual(m.written_files[GUARD], b'starting\n')
         # Written after the listing, before any entry ran.
         tags = [t for t, *_ in wtrace]
         self.assertIn('EXTLIST', tags)
@@ -414,6 +415,8 @@ class ExtensionLoaderTests(unittest.TestCase):
                            'hbapp': self.fixture(ident='FIX4'),
                            'x' * 42 + '.hbapp': self.fixture(ident='FIX5'),   # 48 characters
                            'x' * 41 + '.hbappp': self.fixture(ident='FIX7'),  # .hbapp at 47
+                           'sp ace.hbapp': self.fixture(ident='FIX8'),
+                           'a+b.hbapp': self.fixture(ident='FIX9'),
                            'sub.hbapp/inner.hbapp': self.fixture(ident='FIX6')}).boot()
         self.assertEqual(m.tagged('EXTLIST'), [(0, 0)])
         self.assert_untouched(m)
@@ -483,8 +486,10 @@ class ExtensionLoaderTests(unittest.TestCase):
             m.dispatch()
         self.assertEqual(len(self.loaded(m)), 2)
         pc = int(re.match(r'emulation failed at 0x([0-9a-f]+)', str(crash.exception))[1], 16)
-        base, span = m.tagged('EXTLOAD')[1]
-        self.assertTrue(base <= pc < base + span, 'the crash is inside the dying entry')
+        base, index = m.tagged('EXTLOAD')[1]
+        self.assertEqual(index, 1)
+        self.assertTrue(base <= pc < base + hrl_info(self.fixture_hrl)[2],
+                        'the crash is inside the dying entry')
         self.assertIn(GUARD, m.files)
         # Next boot: same disk, fresh memory.
         disk = {p[len(DIR) + 1:]: d for p, d in m.files.items() if p.startswith(DIR + '/')}
