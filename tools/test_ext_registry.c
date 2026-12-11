@@ -230,6 +230,8 @@ static void test_registry_add(void)
     /* Refused descriptors, each leaving the registry empty. */
     reset();
     CHECK_EQ(ext_registry_add(&reg, NULL), EXT_REG_BAD_DESC);
+    e = desc(A, poll_a, &state_a);
+    CHECK_EQ(ext_registry_add(NULL, &e), EXT_REG_BAD_DESC);
     e = desc(A, poll_a, &state_a); e.magic = HB_EXTENSION_HOST_MAGIC;
     CHECK_EQ(ext_registry_add(&reg, &e), EXT_REG_BAD_DESC);
     e = desc(A, poll_a, &state_a); e.magic = 0;
@@ -264,8 +266,11 @@ static void test_registry_add(void)
         v2.v1 = desc(A, poll_a, &state_a);
         v2.v1.version = HB_EXTENSION_VERSION + 1;
         v2.v1.size = sizeof v2;
+        v2.extra = poll_x;                          /* a v2 field the registry must not call */
         CHECK_EQ(ext_registry_add(&reg, &v2.v1), EXT_REG_OK);
         CHECK(ext_registry_find(&reg, A) == &state_a);
+        ext_registry_poll(&reg);
+        CHECK_STR(order, "a");
     }
 
     /* A size of exactly HB_EXTENSION_V1_SIZE is enough. (That is sizeof(hb_extension_t) on the
@@ -406,6 +411,45 @@ static void test_registry_poll(void)
     CHECK_STR(order, "++d");
 }
 
+/* A `count` past HB_EXTENSION_MAX (memory corruption, or a registry the resident never
+ * zeroed) is treated as HB_EXTENSION_MAX: nothing reads or writes past the arrays. The structs
+ * live in their own heap blocks so the address sanitizer reports any access past them; the
+ * plain build checks the results. */
+static void test_corrupted_count(void)
+{
+    ext_names_t *n = malloc(sizeof *n);
+    memset(n, 0, sizeof *n);
+    for (unsigned i = 0; i < HB_EXTENSION_MAX; i++) ext_names_add(n, SORTED[i + 1]);
+    n->count = 99;
+    ext_names_add(n, SORTED[0]);                    /* sorts first: the last kept one falls off */
+    CHECK_EQ(n->count, HB_EXTENSION_MAX);
+    CHECK_EQ(n->dropped, 1);
+    for (unsigned i = 0; i < HB_EXTENSION_MAX; i++) CHECK_STR(n->name[i], SORTED[i]);
+    n->count = 99;
+    ext_names_add(n, "zzz.hbapp");                  /* sorts last: dropped */
+    CHECK_EQ(n->count, HB_EXTENSION_MAX);
+    CHECK_EQ(n->dropped, 2);
+    free(n);
+
+    static void (*const polls[HB_EXTENSION_MAX])(void) = { poll_a, poll_b, poll_c, poll_d };
+    ext_registry_t *r = malloc(sizeof *r);
+    memset(r, 0, sizeof *r);
+    for (uint32_t i = 0; i < HB_EXTENSION_MAX; i++) {
+        hb_extension_t e = desc(HB_EXTENSION_ID('C', 'N', 'T', '0' + i), polls[i], &state_a);
+        CHECK_EQ(ext_registry_add(r, &e), EXT_REG_OK);
+    }
+    r->count = 99;
+    CHECK(ext_registry_find(r, HB_EXTENSION_ID('C', 'N', 'T', '3')) == &state_a);
+    CHECK(ext_registry_find(r, HB_EXTENSION_ID('N', 'O', 'N', 'E')) == NULL);
+    hb_extension_t more = desc(HB_EXTENSION_ID('M', 'O', 'R', 'E'), poll_x, &state_x);
+    CHECK_EQ(ext_registry_add(r, &more), EXT_REG_FULL);
+    CHECK_EQ(r->count, 99);
+    order_len = 0; order[0] = 0;
+    ext_registry_poll(r);
+    CHECK_STR(order, "abcd");
+    free(r);
+}
+
 int main(void)
 {
     test_name_ok();
@@ -414,6 +458,7 @@ int main(void)
     test_registry_copies();
     test_registry_find();
     test_registry_poll();
+    test_corrupted_count();
     if (failures) { printf("%d check(s) failed\n", failures); return 1; }
     printf("ext_registry: all checks passed\n");
     return 0;

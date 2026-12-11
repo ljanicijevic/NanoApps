@@ -63,7 +63,7 @@ int ext_registry_add(ext_registry_t *r, const hb_extension_t *e)
 {
     /* Check the header words before reading anything else: a descriptor smaller than v1 may
      * end before `id`. */
-    if (!e || e->magic != HB_EXTENSION_MAGIC || e->version < HB_EXTENSION_VERSION ||
+    if (!r || !e || e->magic != HB_EXTENSION_MAGIC || e->version < HB_EXTENSION_VERSION ||
         e->size < HB_EXTENSION_V1_SIZE)
         return EXT_REG_BAD_DESC;
     /* Read each v1 field once: what was checked is what gets stored. */
@@ -72,11 +72,11 @@ int ext_registry_add(ext_registry_t *r, const hb_extension_t *e)
     void *state = e->state;
     if (id == 0) return EXT_REG_BAD_DESC;
 
-    for (uint32_t i = 0; i < r->count; i++)
+    for (uint32_t i = 0; i < r->count && i < HB_EXTENSION_MAX; i++)
         if (r->ext[i].id == id) return EXT_REG_DUP_ID;
     if (r->count >= HB_EXTENSION_MAX) return EXT_REG_FULL;
 
-    ext_entry_t *x = &r->ext[r->count];
+    ext_record_t *x = &r->ext[r->count];
     x->id = id;
     x->poll = poll;
     x->state = state;
