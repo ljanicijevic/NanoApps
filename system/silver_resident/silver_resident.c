@@ -182,6 +182,11 @@ static hb_extension_host_t s_ext_host;      /* an extension may keep the pointer
  * reuses the same static file object (hb_fs.c is not reentrant). action_hook
  * forwards such a dispatch to stock, as disk_bootstrap does while it loads us. */
 static uint8_t s_ext_busy;
+/* Dispatches forwarded to stock while busy (saturating): EXTDONE and EXTGRDRM
+ * log it, so a device trace shows whether nested dispatches really happen. */
+static uint32_t s_ext_forwarded;
+/* One of them was HandleGotoMainScreen, whose app refresh action_hook still owes. */
+static uint8_t s_ext_held_goto_main;
 /* Guard removals still to try. A guard left on disk would make every later boot
  * start without extensions, so a failed removal is retried on the next few
  * dispatches. */
@@ -240,7 +245,7 @@ static void ext_remove_guard(void)
     int removed = hb_fs_remove(HB_EXTENSION_GUARD_PATH);
     s_ext_guard_tries = removed ? 0u : (uint8_t)(s_ext_guard_tries - 1u);
     if (!s_ext_guard_tries)
-        hb_trace_log("EXTGRDRM", (uint32_t)removed, 0);
+        hb_trace_log("EXTGRDRM", (uint32_t)removed, s_ext_forwarded);
 }
 
 /* Out of line, so its locals are not in action_hook's frame on every dispatch. */
@@ -289,7 +294,7 @@ static void ext_load_all(hb_shared_t *shared, uint32_t resident_version)
     for (uint32_t i = 0; i < s_ext_names.count; i++)
         ext_load_one(s_ext_names.name[i], i);
     ext_registry_poll(&s_ext);
-    hb_trace_log("EXTDONE ", s_ext.count, 0);
+    hb_trace_log("EXTDONE ", s_ext.count, s_ext_forwarded);
     s_ext_guard_tries = EXT_GUARD_TRIES;
     ext_remove_guard();
 }
@@ -1913,18 +1918,34 @@ static int rawmsg_hook(void *self, void *msg)
 __attribute__((section(".text.hook"), used, noinline))
 static int action_hook(void *self, const char *name, void *msg)
 {
+    /* A dispatch nested inside the extension loader goes to stock and does
+     * nothing of ours: see s_ext_busy. */
+    if (s_ext_busy) {
+        if (s_ext_forwarded != 0xffffffffu)
+            s_ext_forwarded++;
+        if (name) {
+            const char *p = name, *want = "HandleGotoMainScreen";
+            while (*want && *want == *p) { want++; p++; }
+            if (!*want && !*p) s_ext_held_goto_main = 1;
+        }
+        return ((dispatch_t)HB_SILVER_HOME_DISPATCH_ORIG)(self, name, msg);
+    }
+
     /* Bluetooth serial link upkeep (hb_bt.h). This dispatch hook is the context n7airpods proved
      * safe for L2CAP work. Cheap when idle; opens nothing until an app asks. */
-    /* A dispatch nested inside the extension loader goes to stock: see s_ext_busy. */
-    if (s_ext_busy)
-        return ((dispatch_t)HB_SILVER_HOME_DISPATCH_ORIG)(self, name, msg);
     bt_serial_poll();
     /* Resident extensions' upkeep (hb_extension.h). Empty until (2) loads them. */
     ext_registry_poll(&s_ext);
-    if (s_ext_guard_tries) {
+    /* Retry a failed guard removal, but not from a dispatch nested in our own
+     * registration or refresh I/O (s_refreshing covers both). A Home return
+     * that arrived during the removal gets the refresh it would have had. */
+    if (s_ext_guard_tries && !s_refreshing) {
         s_ext_busy = 1;
         ext_remove_guard();
         s_ext_busy = 0;
+        if (s_ext_held_goto_main && s_apps_loaded)
+            hb_schedule_app_refresh(self);
+        s_ext_held_goto_main = 0;
     }
 
     /* (2) Once per boot: build every forwarding trampoline (in our .bss) from
@@ -1994,6 +2015,7 @@ static int action_hook(void *self, const char *name, void *msg)
         s_ext_busy = 1;
         ext_load_all(&s_shared, s_resident_version);
         s_ext_busy = 0;
+        s_ext_held_goto_main = 0;  /* block (3) below registers the apps anyway */
     }
 
     /* (3) Once per boot: register every app from the on-disk .app PACK. The pack
