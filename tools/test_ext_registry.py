@@ -1,0 +1,37 @@
+"""Build and run the host test of the resident's extension loader logic (tools/test_ext_registry.c)."""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+RES = ROOT / 'system/silver_resident'
+SANITIZE = ['-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-fno-omit-frame-pointer']
+
+
+@unittest.skipUnless(shutil.which('cc'), 'needs a host C compiler')
+class ExtRegistryTests(unittest.TestCase):
+    def build_and_run(self, extra, *, may_skip=False):
+        with tempfile.TemporaryDirectory(prefix='ext-registry-') as td:
+            exe = Path(td) / 'test_ext_registry'
+            build = subprocess.run([
+                'cc', '-std=c99', '-Wall', '-Wextra', '-Werror', '-O1', '-g', *extra,
+                f'-I{RES}', f'-I{ROOT / "sdk"}',
+                str(ROOT / 'tools/test_ext_registry.c'), str(RES / 'ext_registry.c'), '-o', str(exe),
+            ], capture_output=True, text=True)
+            if build.returncode != 0 and may_skip:
+                self.skipTest('the host compiler cannot build with ' + ' '.join(extra) + ':\n' + build.stderr)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            result = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_registry_logic(self):
+        self.build_and_run([])
+
+    def test_registry_logic_sanitized(self):
+        self.build_and_run(SANITIZE, may_skip=True)
+
+
+if __name__ == '__main__':
+    unittest.main()
